@@ -1,7 +1,7 @@
 import Foundation
 import SwiftSoup
 
-/// Object representing a work on AO3. Contains statistics, metadata and chapter information.
+/// Object representing a work on AO3. Contains statistics, metadata, and chapter information.
 public class AO3Work: AO3Data, @unchecked Sendable {
     public let id: Int
     public internal(set) var title: String = ""
@@ -20,21 +20,38 @@ public class AO3Work: AO3Data, @unchecked Sendable {
     public internal(set) var updated: Date = Date()
     public internal(set) var chapters: [AO3ChapterInfo] = []
     public internal(set) var workSkinCSS: String? = nil
-    
-    // Internal-only: First chapter content parsed from work page (used for caching)
+
+    // First chapter content parsed from the work page (used for caching to avoid a duplicate request)
     public internal(set) var firstChapterContent: String?
     public internal(set) var firstChapterHTML: String?
     public internal(set) var firstChapterNotes: [String] = []
     public internal(set) var firstChapterSummary: String = ""
-    
-    // Static formatter for date parsing in init
-    private static let dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
-    
-    public init(id: Int, title: String, authors: [AO3User], summary: String, rating: AO3Rating, warnings: [AO3Warning], categories: [AO3Category], fandoms: [String], relationships: [String], characters: [String], freeforms: [String], series: [String], status: String, publishedDate: String, updatedDate: String, words: Int, chapters: Int, chapterCount: Int, comments: Int, kudos: Int, bookmarks: Int, hits: Int, language: String) {
+
+    public init(
+        id: Int,
+        title: String,
+        authors: [AO3User],
+        summary: String,
+        rating: AO3Rating,
+        warnings: [AO3Warning],
+        categories: [AO3Category],
+        fandoms: [String],
+        relationships: [String],
+        characters: [String],
+        freeforms: [String],
+        series: [String],
+        status: String,
+        publishedDate: String,
+        updatedDate: String,
+        words: Int,
+        chapters: Int,
+        chapterCount: Int,
+        comments: Int,
+        kudos: Int,
+        bookmarks: Int,
+        hits: Int,
+        language: String
+    ) {
         self.id = id
         self.title = title
         self.authors = authors
@@ -46,48 +63,48 @@ public class AO3Work: AO3Data, @unchecked Sendable {
         self.characters = characters
         self.additionalTags = freeforms
         self.language = language
+        self.firstChapterSummary = summary
+        let totalStr = chapterCount > 0 ? String(chapterCount) : "?"
         self.stats = [
             "words": String(words),
-            "chapters": "\(chapters)/\(chapterCount)",
+            "chapters": "\(chapters)/\(totalStr)",
             "comments": String(comments),
             "kudos": String(kudos),
             "bookmarks": String(bookmarks),
             "hits": String(hits)
         ]
-        self.published = AO3Work.dateFormatter.date(from: publishedDate) ?? Date()
-        self.updated = AO3Work.dateFormatter.date(from: updatedDate) ?? self.published
+        self.published = AO3DateParser.shared.parseISODate(publishedDate) ?? Date()
+        self.updated = AO3DateParser.shared.parseISODate(updatedDate) ?? self.published
         super.init()
     }
-    
+
     internal init(id: Int) async throws {
         self.id = id
-        // Default language to English if not set yet (will be overwritten by loadWorkData)
         self.language = "English"
         super.init()
         errorMappings[404] = "Cannot find work with specified ID"
         try await loadWorkData()
     }
-    
-    /// Internal initializer for creating a work from a pre-fetched document (e.g., from chapter page)
-    internal init(id: Int, document: Document) async throws {
+
+    /// Creates a work from a pre-fetched HTML document (e.g., from a chapter or full-work page).
+    internal init(id: Int, document: Document, includeFirstChapter: Bool = true) async throws {
         self.id = id
-        self.language = "English" // Default
+        self.language = "English"
         super.init()
         let parser = AO3WorkParser()
-        try await parser.parse(document: document, into: self)
+        try await parser.parse(document: document, into: self, includeFirstChapter: includeFirstChapter)
     }
-    
-    /// Internal initializer for creating a work from a search result blurb (no network fetch)
+
+    /// Creates a work from a listing blurb element (no network fetch).
     internal init(id: Int, blurb: Element) throws {
         self.id = id
-        self.language = "English" // Default
+        self.language = "English"
         super.init()
         let parser = AO3SearchResultParser()
         try parser.parseBlurb(blurb, into: self)
     }
 
-    /// Create an AO3Work from an AO3WorkBlurb
-    /// Useful for converting type-safe blurb data into the full work model
+    /// Creates an `AO3Work` from an `AO3WorkBlurb`.
     public convenience init(from blurb: AO3WorkBlurb) {
         self.init(
             id: blurb.id,
@@ -103,8 +120,8 @@ public class AO3Work: AO3Data, @unchecked Sendable {
             freeforms: blurb.additionalTags,
             series: [],
             status: blurb.stats.isComplete ? "Complete" : "In Progress",
-            publishedDate: AO3Work.dateFormatter.string(from: blurb.published),
-            updatedDate: AO3Work.dateFormatter.string(from: blurb.updated),
+            publishedDate: AO3DateParser.shared.formatISODate(blurb.published),
+            updatedDate: AO3DateParser.shared.formatISODate(blurb.updated),
             words: blurb.stats.words,
             chapters: blurb.stats.currentChapterCount,
             chapterCount: blurb.stats.totalChapterCount ?? 0,
@@ -115,14 +132,14 @@ public class AO3Work: AO3Data, @unchecked Sendable {
             language: blurb.language
         )
     }
-    
+
     private enum CodingKeys: String, CodingKey {
         case id, title, authors, archiveWarning, rating, category, fandom
         case relationships, characters, additionalTags, language, stats
         case published, updated, chapters, workSkinCSS
         case firstChapterContent, firstChapterHTML, firstChapterNotes, firstChapterSummary
     }
-    
+
     required public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(Int.self, forKey: .id)
@@ -147,7 +164,7 @@ public class AO3Work: AO3Data, @unchecked Sendable {
         firstChapterSummary = try container.decodeIfPresent(String.self, forKey: .firstChapterSummary) ?? ""
         super.init()
     }
-    
+
     public override func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
@@ -171,32 +188,27 @@ public class AO3Work: AO3Data, @unchecked Sendable {
         try container.encode(firstChapterNotes, forKey: .firstChapterNotes)
         try container.encode(firstChapterSummary, forKey: .firstChapterSummary)
     }
-    
+
     private func loadWorkData() async throws {
         let document = try await getDocument()
         let parser = AO3WorkParser()
-        try await parser.parse(document: document, into: self)
+        try await parser.parse(document: document, into: self, includeFirstChapter: true)
     }
-    
+
     internal override func buildURL() -> String {
-        return "https://archiveofourown.org/works/\(id)"
+        // Always include `view_adult=true` to avoid a wasted 2x round-trip on adult interstitials
+        "\(AO3Utils.baseURL)/works/\(id)?view_adult=true"
     }
-    
-    /// Returns an AO3Chapter based on a chapter ID
-    /// - Parameter chapterID: The chapter ID
-    /// - Returns: AO3Chapter object
-    /// - Throws: AO3Exception if chapter not found
+
+    /// Returns an `AO3Chapter` based on a chapter ID.
     public func getChapter(_ chapterID: Int) async throws -> AO3Chapter {
         guard chapters.contains(where: { $0.id == chapterID }) else {
             throw AO3Exception.chapterNotFound(chapterID)
         }
         return try await AO3.getChapter(workID: id, chapterID: chapterID)
     }
-    
-    /// Returns an AO3Chapter based on chapter number (1-indexed)
-    /// - Parameter number: The chapter number (1 for first chapter, 2 for second, etc.)
-    /// - Returns: AO3Chapter object
-    /// - Throws: AO3Exception if chapter not found
+
+    /// Returns an `AO3Chapter` based on 1-indexed chapter number.
     public func getChapter(number: Int) async throws -> AO3Chapter {
         guard let chapterInfo = chapters.first(where: { $0.number == number }) else {
             throw AO3Exception.chapterNotFound(-1)

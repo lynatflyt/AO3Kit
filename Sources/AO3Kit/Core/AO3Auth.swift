@@ -27,290 +27,371 @@ public extension Notification.Name {
     static let ao3AuthStateChanged = Notification.Name("AO3AuthStateChanged")
 }
 
-/// Actor for managing AO3 authentication
+/// Actor for managing AO3 authentication, CSRF tokens, bookmarks, kudos, and hit recording.
 public actor AO3Auth {
     public static let shared = AO3Auth()
 
-    private static let loginURL = "https://archiveofourown.org/users/login"
+    private static let loginURL = "\(AO3Utils.baseURL)/users/login"
+    private static let tokenDispenserURL = "\(AO3Utils.baseURL)/token_dispenser.json"
+    private static let kudosURL = "\(AO3Utils.baseURL)/kudos.js"
     private static let ao3Domain = "archiveofourown.org"
+
+    private static let usersPathRegex = try! NSRegularExpression(pattern: #"/users/([^/?#]+)"#)
+    private static let pseudInputRegex = try! NSRegularExpression(
+        pattern: #"name=["']bookmark\[pseud_id\]["'][^>]*value=["'](\d+)["']|value=["'](\d+)["'][^>]*name=["']bookmark\[pseud_id\]["']"#
+    )
+    private static let pseudSelectOptionRegex = try! NSRegularExpression(
+        pattern: #"<option[^>]*selected[^>]*value=["'](\d+)["']|<option[^>]*value=["'](\d+)["'][^>]*selected"#
+    )
+    private static let authTokenInputRegex = try! NSRegularExpression(
+        pattern: #"name=["']authenticity_token["'][^>]*value=["']([^"']+)["']|value=["']([^"']+)["'][^>]*name=["']authenticity_token["']"#
+    )
 
     private(set) public var state: AO3AuthState = .loggedOut
 
-    /// The current CSRF token extracted from AO3 pages
-    /// This is refreshed whenever we fetch an AO3 page (session check, etc.)
+    /// Whether the user is currently believed to be logged in.
+    public var isLoggedIn: Bool {
+        state.isLoggedIn
+    }
+
+    /// The current CSRF token fetched from `/token_dispenser.json` or an AO3 page.
     private(set) public var csrfToken: String?
+
+    /// Cached default `pseud_id` for the logged-in user (avoids extra GETs on subsequent bookmarks).
+    private var cachedPseudID: String?
+
+    /// Work IDs whose hits have already been reported during the current AO3 hit window (rolls at 03:00 UTC).
+    private var recordedHitDayKey: Int = 0
+    private var recordedHitWorkIDs: Set<Int> = []
 
     private init() {}
 
     // MARK: - Login
 
-    /// Attempts to log in to AO3 with the given credentials
-    /// - Parameters:
-    ///   - username: The username or email
-    ///   - password: The password
-    ///   - rememberMe: Whether to persist the session (default true)
-    /// - Throws: AO3Exception if login fails
+    /// Attempts to log in to AO3 with the given credentials.
+    /// Uses `/token_dispenser.json` for CSRF and suppresses the post-login 302 dashboard redirect.
     public func login(username: String, password: String, rememberMe: Bool = true) async throws {
-        // Step 1: GET the login page to extract CSRF token
-        let csrfToken = try await extractCSRFToken()
+        // Step 1: Fetch lightweight JSON CSRF token (~100 bytes instead of full HTML login page)
+        let token = try await refreshCSRFToken()
 
-        // Step 2: POST the login form
+        // Step 2: POST credentials without following the post-login redirect to the full dashboard
         var formData: [String: String] = [
-            "authenticity_token": csrfToken,
+            "authenticity_token": token,
             "user[login]": username,
             "user[password]": password,
             "commit": "Log In"
         ]
-
         if rememberMe {
             formData["user[remember_me]"] = "1"
         }
 
-        // Step 2: POST the login form
-        let (data, statusCode) = try await AO3Utils.postRequest(Self.loginURL, formData: formData)
+        let response = try await AO3Utils.post(
+            Self.loginURL,
+            formData: formData,
+            followRedirects: false
+        )
 
-        // Step 3: Parse response
-        guard let body = String(data: data, encoding: .utf8) else {
-            throw AO3Exception.noBodyReturned
-        }
-
-        // Check for error messages in response
-        let document = try SwiftSoup.parse(body)
-
-        // Check for flash messages
-        let allFlash = try document.select("div.flash")
-        for flash in allFlash {
-            let flashText = try flash.text()
-
-            // "Already logged in" means success - extract username and return
-            if flashText.contains("already logged in") {
-                if let extractedUsername = try extractUsernameFromPage(document) {
-                    state = .loggedIn(username: extractedUsername)
-                    return
-                }
+        // Step 3: Fast path — AO3 returns 302 redirecting to /users/<username> on success
+        if (300...399).contains(response.statusCode) {
+            if let location = response.redirectLocation,
+               let redirectUsername = Self.extractUsername(fromPath: location) {
+                setLoggedIn(username: redirectUsername)
+                return
             }
-        }
 
-        // AO3 returns error messages in a div with class "flash error"
-        if let errorDiv = try document.select("div.flash.error").first() {
-            let errorMessage = try errorDiv.text()
-            throw AO3Exception.authenticationFailed(errorMessage)
-        }
-
-        // Check if we're now logged in by looking for the logged-in user greeting
-        if let extractedUsername = try extractUsernameFromPage(document) {
-            state = .loggedIn(username: extractedUsername)
-            return
-        }
-
-        // If status code indicates redirect (302) and no error, check cookies
-        if statusCode == 302 || statusCode == 200 {
-            // Try to validate session via cookies
             if let detectedUsername = await checkSessionFromCookies() {
-                state = .loggedIn(username: detectedUsername)
+                setLoggedIn(username: detectedUsername)
+                return
+            }
+
+            // Cookies are present and server redirected without error
+            if hasSessionCookies() {
+                setLoggedIn(username: username)
                 return
             }
         }
 
-        // If we get here without finding an error or a successful login indicator
-        throw AO3Exception.authenticationFailed("Login failed for unknown reason. Status: \(statusCode)")
+        // Step 4: Parse HTML response (e.g., 200 with validation/flash errors)
+        guard let body = String(data: response.data, encoding: .utf8) else {
+            throw AO3Exception.noBodyReturned
+        }
+
+        let document = try SwiftSoup.parse(body)
+
+        if let tokenFromPage = Self.extractCSRFToken(from: document) {
+            csrfToken = tokenFromPage
+        }
+
+        for flash in try document.select("div.flash") {
+            let flashText = try flash.text()
+            if flashText.contains("already logged in"),
+               let extractedUsername = Self.extractUsername(from: document) {
+                setLoggedIn(username: extractedUsername)
+                return
+            }
+        }
+
+        if let errorDiv = try document.select("div.flash.error").first() {
+            throw AO3Exception.authenticationFailed(try errorDiv.text())
+        }
+
+        if let extractedUsername = Self.extractUsername(from: document) {
+            setLoggedIn(username: extractedUsername)
+            return
+        }
+
+        if response.statusCode == 200,
+           let detectedUsername = await checkSessionFromCookies() {
+            setLoggedIn(username: detectedUsername)
+            return
+        }
+
+        throw AO3Exception.authenticationFailed("Login failed for unknown reason. Status: \(response.statusCode)")
     }
 
     // MARK: - Logout
 
-    /// Logs out by clearing AO3 cookies
+    /// Logs out by clearing all AO3 cookies and cached session state.
+    /// Sending zero session cookies when logged out also enables nginx cache hits for public pages.
     public func logout() async {
         clearAO3Cookies()
+        csrfToken = nil
+        cachedPseudID = nil
         state = .loggedOut
+        postAuthStateChanged()
     }
 
     // MARK: - Bookmarks
 
-    /// Creates a bookmark for a work on AO3
-    /// - Parameters:
-    ///   - bookmark: The bookmark data to create
-    /// - Returns: The result of the bookmark operation
-    /// - Throws: AO3Exception if not authenticated or if the request fails
+    /// Creates a bookmark for a work on AO3.
+    /// Uses cached `pseud_id` or the lightweight `/works/:id/bookmarks/new.js` endpoint instead of fetching the full work HTML,
+    /// and suppresses the post-create 302 redirect.
     public func createBookmark(_ bookmark: AO3Bookmark) async throws -> AO3BookmarkResult {
         guard case .loggedIn = state else {
             throw AO3Exception.notAuthenticated
         }
 
-        // Step 1: Fetch the work page to get CSRF token and pseud_id from bookmark form
-        let workURL = "https://archiveofourown.org/works/\(bookmark.workID)"
-        let (data, statusCode) = try await AO3Utils.syncRequest(workURL)
+        let pseudID = try await resolvePseudID(forWorkID: bookmark.workID)
+        let token = try await validCSRFToken()
 
-        guard statusCode == 200 else {
-            throw AO3Exception.invalidStatusCode(statusCode, "Failed to load work page")
-        }
+        return try await submitBookmark(bookmark, pseudID: pseudID, csrfToken: token, allowRetry: true)
+    }
 
-        guard let body = String(data: data, encoding: .utf8) else {
-            throw AO3Exception.noBodyReturned
-        }
-
-        let document = try SwiftSoup.parse(body)
-
-        // Check if already bookmarked (form would be for editing, not creating)
-        if try document.select("a.bookmark_form_placement_open:contains(Edit)").first() != nil {
-            return .alreadyExists
-        }
-
-        // Parse bookmark form for CSRF token and pseud_id
-        guard let form = try document.select("form[action*='/bookmarks']").first() else {
-            throw AO3Exception.generic("Bookmark form not found - you may need to log in")
-        }
-
-        guard let csrfInput = try form.select("input[name='authenticity_token']").first(),
-              let csrfToken = try? csrfInput.attr("value"),
-              !csrfToken.isEmpty else {
-            throw AO3Exception.csrfTokenNotFound
-        }
-
-        guard let pseudInput = try form.select("input[name='bookmark[pseud_id]']").first(),
-              let pseudID = try? pseudInput.attr("value"),
-              !pseudID.isEmpty else {
-            throw AO3Exception.generic("Could not find pseud_id - you may need to log in")
-        }
-
-        // Step 2: POST the bookmark
+    private func submitBookmark(
+        _ bookmark: AO3Bookmark,
+        pseudID: String,
+        csrfToken: String,
+        allowRetry: Bool
+    ) async throws -> AO3BookmarkResult {
         let formData = bookmark.toFormData(pseudID: pseudID, csrfToken: csrfToken)
-        let bookmarkURL = "https://archiveofourown.org/works/\(bookmark.workID)/bookmarks"
+        let bookmarkURL = "\(AO3Utils.baseURL)/works/\(bookmark.workID)/bookmarks"
 
-        let (responseData, responseStatus) = try await AO3Utils.postRequest(bookmarkURL, formData: formData)
+        let response = try await AO3Utils.post(
+            bookmarkURL,
+            formData: formData,
+            headers: ["X-CSRF-Token": csrfToken],
+            followRedirects: false
+        )
 
-        // AO3 typically redirects on success (302) or returns 200 with the bookmark page
-        if responseStatus == 302 || responseStatus == 200 {
-            // Check response for success indicators
-            if let responseBody = String(data: responseData, encoding: .utf8) {
-                let responseDoc = try SwiftSoup.parse(responseBody)
+        // 302 redirect to /bookmarks/:id indicates successful creation
+        if (300...399).contains(response.statusCode) {
+            return .created
+        }
 
-                // Check for error messages
-                if let errorDiv = try responseDoc.select("div.flash.error").first() {
-                    let errorMessage = try errorDiv.text()
-                    throw AO3Exception.generic("Bookmark failed: \(errorMessage)")
+        // 422 often indicates an expired CSRF token; refresh once via token_dispenser.json and retry
+        if response.statusCode == 422, allowRetry {
+            let freshToken = try await refreshCSRFToken()
+            return try await submitBookmark(bookmark, pseudID: pseudID, csrfToken: freshToken, allowRetry: false)
+        }
+
+        if response.statusCode == 200 {
+            if let body = String(data: response.data, encoding: .utf8) {
+                if body.localizedCaseInsensitiveContains("already bookmarked") {
+                    return .alreadyExists
+                }
+                let document = try SwiftSoup.parse(body)
+                if let errorDiv = try document.select("div.flash.error, #error").first() {
+                    let message = try errorDiv.text()
+                    if message.localizedCaseInsensitiveContains("already bookmarked") {
+                        return .alreadyExists
+                    }
+                    throw AO3Exception.generic("Bookmark failed: \(message)")
                 }
             }
             return .created
         }
 
-        throw AO3Exception.invalidStatusCode(responseStatus, "Failed to create bookmark")
+        throw AO3Exception.invalidStatusCode(response.statusCode, "Failed to create bookmark")
     }
 
-    /// Deletes a bookmark for a work
-    /// - Parameter workID: The work ID to remove the bookmark from
-    /// - Throws: AO3Exception if not authenticated or if the request fails
+    /// Resolves the logged-in user's default `pseud_id` using the lightweight `bookmarks/new.js` dynamic form endpoint.
+    private func resolvePseudID(forWorkID workID: Int) async throws -> String {
+        if let cachedPseudID, !cachedPseudID.isEmpty {
+            return cachedPseudID
+        }
+
+        let newJSURL = "\(AO3Utils.baseURL)/works/\(workID)/bookmarks/new.js"
+        let response = try await AO3Utils.get(
+            newJSURL,
+            headers: [
+                "Accept": "text/javascript, application/javascript, */*; q=0.1",
+                "X-Requested-With": "XMLHttpRequest"
+            ],
+            followRedirects: false
+        )
+
+        guard response.statusCode == 200,
+              let rawJS = String(data: response.data, encoding: .utf8) else {
+            if (300...399).contains(response.statusCode) {
+                throw AO3Exception.notAuthenticated
+            }
+            throw AO3Exception.invalidStatusCode(response.statusCode, "Failed to fetch bookmark form")
+        }
+
+        // Unescape JS string escapes (`\"` -> `"`, `\/` -> `/`) emitted by Rails `escape_javascript`
+        let unescaped = rawJS
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\'", with: "'")
+            .replacingOccurrences(of: "\\/", with: "/")
+
+        if let extractedToken = Self.firstCaptureGroup(matching: Self.authTokenInputRegex, in: unescaped) {
+            csrfToken = extractedToken
+        }
+
+        if let extractedPseudID = Self.firstCaptureGroup(matching: Self.pseudInputRegex, in: unescaped)
+            ?? Self.firstCaptureGroup(matching: Self.pseudSelectOptionRegex, in: unescaped) {
+            cachedPseudID = extractedPseudID
+            return extractedPseudID
+        }
+
+        // Fallback: check any <select name="bookmark[pseud_id]"> first option value
+        if let selectStart = unescaped.range(of: "bookmark[pseud_id]") {
+            let tail = String(unescaped[selectStart.upperBound...])
+            let doc = try SwiftSoup.parseBodyFragment("<select \(tail)")
+            if let optionValue = try doc.select("option").first()?.attr("value"), !optionValue.isEmpty {
+                cachedPseudID = optionValue
+                return optionValue
+            }
+        }
+
+        throw AO3Exception.generic("Could not find pseud_id - you may need to log in")
+    }
+
+    /// Deletes a bookmark for a work.
     public func deleteBookmark(workID: Int) async throws {
         guard case .loggedIn = state else {
             throw AO3Exception.notAuthenticated
         }
-
-        // First fetch the bookmarks page to find the bookmark ID and delete form
-        // This is more complex - AO3 requires finding the specific bookmark ID
-        // For now, we'll implement this when we have the user's bookmarks list
         throw AO3Exception.generic("deleteBookmark not yet implemented")
     }
 
     // MARK: - Kudos
 
-    /// Leave kudos on a work
-    /// - Parameters:
-    ///   - workID: The ID of the work
-    /// - Returns: True if kudos were left successfully or were already left
-    /// - Note: This method automatically fetches a fresh CSRF token before making the request
+    /// Leaves kudos on a work via `POST /kudos.js`.
+    /// Reuses the cached CSRF token (or fetches `/token_dispenser.json`), uses the shared URLSession,
+    /// and automatically retries once if AO3 reports `422 auth_error`.
     public func leaveKudos(workID: Int) async throws -> Bool {
-        // Always fetch a fresh CSRF token to avoid stale token issues
-        let token = try await refreshCSRFToken()
+        let token = try await validCSRFToken()
+        return try await submitKudos(workID: workID, token: token, allowRetry: true)
+    }
 
-        let url = URL(string: "https://archiveofourown.org/kudos.js")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-
-        // Headers
-        request.addValue(token, forHTTPHeaderField: "X-CSRF-Token")
-        request.addValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
-
-        // Manually add cookies
-        let cookies = getAO3Cookies()
-        let cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-        request.addValue(cookieHeader, forHTTPHeaderField: "Cookie")
-
-        // Form URL-encoded body
-        let bodyParameters = [
+    private func submitKudos(workID: Int, token: String, allowRetry: Bool) async throws -> Bool {
+        let formData: [String: String] = [
             "authenticity_token": token,
             "kudo[commentable_id]": String(workID),
             "kudo[commentable_type]": "Work"
         ]
-        let bodyString = bodyParameters
-            .map { key, value in
-                let encodedKey = key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? key
-                let encodedValue = value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? value
-                return "\(encodedKey)=\(encodedValue)"
-            }
-            .joined(separator: "&")
-        request.httpBody = bodyString.data(using: .utf8, allowLossyConversion: true)
 
-        // Create a fresh session for the request
-        let sessionConfig = URLSessionConfiguration.default
-        let session = URLSession(configuration: sessionConfig, delegate: nil, delegateQueue: nil)
+        let response = try await AO3Utils.post(
+            Self.kudosURL,
+            formData: formData,
+            headers: [
+                "X-CSRF-Token": token,
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "text/javascript, application/json, */*; q=0.1"
+            ],
+            followRedirects: false
+        )
 
-        let (data, response) = try await session.data(for: request)
-        session.finishTasksAndInvalidate()
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw AO3Exception.parsingError("Failed to parse response", nil)
-        }
-
-        // 201 Created: Success
-        if httpResponse.statusCode == 201 {
+        if response.statusCode == 201 {
             return true
         }
 
-        // 422 Unprocessable Entity: Could be "already left kudos" OR "auth error"
-        if httpResponse.statusCode == 422 {
-            if let responseBody = String(data: data, encoding: .utf8),
+        if response.statusCode == 422 {
+            if let responseBody = String(data: response.data, encoding: .utf8),
                responseBody.contains("auth_error") {
+                if allowRetry {
+                    let freshToken = try await refreshCSRFToken()
+                    return try await submitKudos(workID: workID, token: freshToken, allowRetry: false)
+                }
                 throw AO3Exception.csrfTokenExpired
             }
-            // Otherwise, 422 means already left kudos = success
+            // Any other 422 means kudos were already left on this work
             return true
         }
 
-        throw AO3Exception.invalidStatusCode(httpResponse.statusCode, "Failed to leave kudos")
+        throw AO3Exception.invalidStatusCode(response.statusCode, "Failed to leave kudos")
     }
 
-    // MARK: - Session Validation
+    // MARK: - Hit Recording
 
-    /// Checks if there's an existing valid session and updates state accordingly
-    /// - Returns: The current auth state after checking
+    /// Records a work hit via AO3's native JSON endpoint (`POST /works/:id/hit_count.json`).
+    /// Deduplicates locally using AO3's daily window (rolling at 03:00 UTC) so repeat chapter opens don't spam the endpoint.
+    public func recordHit(workID: Int) async {
+        let currentDayKey = Self.ao3HitDayKey(for: Date())
+        if currentDayKey != recordedHitDayKey {
+            recordedHitDayKey = currentDayKey
+            recordedHitWorkIDs.removeAll(keepingCapacity: true)
+        }
+
+        guard !recordedHitWorkIDs.contains(workID) else { return }
+        recordedHitWorkIDs.insert(workID)
+
+        let hitURL = "\(AO3Utils.baseURL)/works/\(workID)/hit_count.json"
+        _ = try? await AO3Utils.post(
+            hitURL,
+            formData: [:],
+            headers: [
+                "Accept": "application/json",
+                "X-Requested-With": "XMLHttpRequest"
+            ],
+            followRedirects: false
+        )
+    }
+
+    /// Computes a day index that rolls over at 03:00 UTC to match OTW Archive's `RedisHitCounter`.
+    private static func ao3HitDayKey(for date: Date) -> Int {
+        let shifted = date.timeIntervalSince1970 - (3 * 3600)
+        return Int(floor(shifted / 86_400))
+    }
+
+    // MARK: - Session & CSRF
+
+    /// Checks if there's an existing valid session and updates state accordingly.
     @discardableResult
     public func checkExistingSession() async -> AO3AuthState {
-        // First check if we have AO3 cookies
-        guard hasAO3Cookies() else {
+        guard hasSessionCookies() else {
             state = .loggedOut
             return state
         }
 
-        // Try to fetch a page that shows login status
         do {
-            let (data, statusCode) = try await AO3Utils.syncRequest("https://archiveofourown.org")
-
-            guard statusCode == 200,
-                  let body = String(data: data, encoding: .utf8) else {
+            let response = try await AO3Utils.get(AO3Utils.baseURL)
+            guard response.statusCode == 200,
+                  let body = String(data: response.data, encoding: .utf8) else {
                 state = .loggedOut
                 return state
             }
 
             let document = try SwiftSoup.parse(body)
-
-            // Extract and store CSRF token from meta tags
-            if let token = extractCSRFTokenFromPage(document) {
+            if let token = Self.extractCSRFToken(from: document) {
                 csrfToken = token
             }
 
-            // Use the shared username extraction logic
-            if let username = try extractUsernameFromPage(document) {
-                state = .loggedIn(username: username)
+            if let username = Self.extractUsername(from: document) {
+                setLoggedIn(username: username)
             } else {
+                cachedPseudID = nil
                 state = .loggedOut
             }
         } catch {
@@ -320,19 +401,34 @@ public actor AO3Auth {
         return state
     }
 
-    /// Refreshes the CSRF token by fetching the AO3 homepage
-    /// Call this before making actions that require a fresh token (like leaving kudos)
+    /// Refreshes the CSRF token via AO3's lightweight `GET /token_dispenser.json` endpoint (~100 bytes),
+    /// avoiding a full homepage HTML download and parse.
     public func refreshCSRFToken() async throws -> String {
-        let (data, statusCode) = try await AO3Utils.syncRequest("https://archiveofourown.org")
+        let response = try await AO3Utils.get(
+            Self.tokenDispenserURL,
+            headers: ["Accept": "application/json"]
+        )
 
-        guard statusCode == 200,
-              let body = String(data: data, encoding: .utf8) else {
-            throw AO3Exception.invalidStatusCode(statusCode, "Failed to fetch AO3 page for CSRF token")
+        if response.statusCode == 200 {
+            struct TokenPayload: Decodable {
+                let token: String
+            }
+            if let payload = try? AO3Utils.jsonDecoder.decode(TokenPayload.self, from: response.data),
+               !payload.token.isEmpty {
+                csrfToken = payload.token
+                return payload.token
+            }
+        }
+
+        // Fallback to scraping homepage meta tag only if token_dispenser fails unexpectedly
+        let fallback = try await AO3Utils.get(AO3Utils.baseURL)
+        guard fallback.statusCode == 200,
+              let body = String(data: fallback.data, encoding: .utf8) else {
+            throw AO3Exception.invalidStatusCode(fallback.statusCode, "Failed to fetch CSRF token")
         }
 
         let document = try SwiftSoup.parse(body)
-
-        guard let token = extractCSRFTokenFromPage(document) else {
+        guard let token = Self.extractCSRFToken(from: document) else {
             throw AO3Exception.csrfTokenNotFound
         }
 
@@ -340,101 +436,41 @@ public actor AO3Auth {
         return token
     }
 
-    // MARK: - Private Helpers
-
-    private func extractUsernameFromPage(_ document: Document) throws -> String? {
-        // Method 1: Look for "Hi, username!" in nav#greeting dropdown toggle
-        // The actual HTML structure is: <nav id="greeting"> ... <a class="dropdown-toggle">Hi, username!</a>
-        if let greetingLink = try document.select("nav#greeting a.dropdown-toggle").first() {
-            let greetingText = try greetingLink.text()
-
-            // Parse "Hi, username!" pattern
-            if greetingText.hasPrefix("Hi, ") {
-                let afterHi = greetingText.dropFirst(4) // Remove "Hi, "
-                // Username ends at "!" or first space after the name
-                if let exclamationIndex = afterHi.firstIndex(of: "!") {
-                    let username = String(afterHi[..<exclamationIndex])
-                    return username
-                }
-            }
+    private func validCSRFToken() async throws -> String {
+        if let csrfToken, !csrfToken.isEmpty {
+            return csrfToken
         }
-
-        // Method 2: Look for link to user profile in greeting nav
-        if let greetingLink = try document.select("nav#greeting a[href*='/users/']").first() {
-            let href = try greetingLink.attr("href")
-            // Extract username from /users/username path
-            if let match = href.range(of: "/users/([^/]+)", options: .regularExpression) {
-                let fullMatch = String(href[match])
-                let username = fullMatch.replacingOccurrences(of: "/users/", with: "")
-                return username
-            }
-        }
-
-        // Method 3: Look for My Dashboard link which contains username
-        // The link text is "My Dashboard" and href is /users/username
-        if let dashboardLink = try document.select("a:contains(My Dashboard)[href*='/users/']").first() {
-            let href = try dashboardLink.attr("href")
-            // Extract from /users/username
-            let components = href.split(separator: "/")
-            if components.count >= 2, let usersIndex = components.firstIndex(of: "users") {
-                let usernameIndex = components.index(after: usersIndex)
-                if usernameIndex < components.endIndex {
-                    return String(components[usernameIndex])
-                }
-            }
-        }
-
-        return nil
-    }
-
-    /// Extracts the CSRF token from the meta tags in an AO3 page
-    /// <meta name="csrf-token" content="..."/>
-    private func extractCSRFTokenFromPage(_ document: Document) -> String? {
-        do {
-            if let metaTag = try document.select("meta[name=csrf-token]").first() {
-                let token = try metaTag.attr("content")
-                if !token.isEmpty {
-                    return token
-                }
-            }
-        } catch {
-            // Silently fail - token extraction is best-effort
-        }
-        return nil
+        return try await refreshCSRFToken()
     }
 
     // MARK: - Passive Session Validation
 
-    /// Validates the current session by checking if a username was found on the page.
-    /// Call this after parsing any AO3 HTML page to passively detect session expiration.
-    /// If we think we're logged in but no username was found, updates state to logged out.
-    /// - Parameter foundUsername: The username extracted from the page, or nil if not found
+    /// Validates the current session against a username passively extracted from an AO3 page.
     public func validateSessionWithUsername(_ foundUsername: String?) {
-        // Only check if we think we're logged in
         guard case .loggedIn(let expectedUsername) = state else { return }
 
-        if let foundUsername = foundUsername {
-            // Session still valid - optionally verify username matches
+        if let foundUsername {
             if foundUsername != expectedUsername {
-                state = .loggedIn(username: foundUsername)
+                setLoggedIn(username: foundUsername)
                 postAuthStateChanged()
             }
         } else {
-            // No greeting found - session has expired
+            cachedPseudID = nil
             state = .loggedOut
             postSessionExpired()
         }
     }
 
-    /// Extracts username from a parsed AO3 page (static, can be called outside actor)
-    /// - Parameter document: The parsed HTML document
-    /// - Returns: The username if found, nil otherwise
+    /// Extracts the logged-in username from a parsed AO3 HTML document.
     public static func extractUsername(from document: Document) -> String? {
         do {
-            // Method 1: Look for "Hi, username!" in nav#greeting dropdown toggle
-            if let greetingLink = try document.select("nav#greeting a.dropdown-toggle").first() {
-                let greetingText = try greetingLink.text()
+            // Fast path: scope to nav#greeting first (present on every logged-in AO3 page)
+            guard let greeting = try document.getElementById("greeting") else {
+                return nil
+            }
 
+            if let greetingLink = try greeting.select("a.dropdown-toggle").first() {
+                let greetingText = try greetingLink.text()
                 if greetingText.hasPrefix("Hi, ") {
                     let afterHi = greetingText.dropFirst(4)
                     if let exclamationIndex = afterHi.firstIndex(of: "!") {
@@ -443,41 +479,69 @@ public actor AO3Auth {
                 }
             }
 
-            // Method 2: Look for link to user profile in greeting nav
-            if let greetingLink = try document.select("nav#greeting a[href*='/users/']").first() {
-                let href = try greetingLink.attr("href")
-                if let match = href.range(of: "/users/([^/]+)", options: .regularExpression) {
-                    let fullMatch = String(href[match])
-                    return fullMatch.replacingOccurrences(of: "/users/", with: "")
-                }
-            }
-
-            // Method 3: Look for My Dashboard link
-            if let dashboardLink = try document.select("a:contains(My Dashboard)[href*='/users/']").first() {
-                let href = try dashboardLink.attr("href")
-                let components = href.split(separator: "/")
-                if components.count >= 2, let usersIndex = components.firstIndex(of: "users") {
-                    let usernameIndex = components.index(after: usersIndex)
-                    if usernameIndex < components.endIndex {
-                        return String(components[usernameIndex])
-                    }
+            if let userLink = try greeting.select("a[href*='/users/']").first() {
+                let href = try userLink.attr("href")
+                if let username = extractUsername(fromPath: href) {
+                    return username
                 }
             }
         } catch {
-            // Silently fail - username extraction is best-effort
+            // Best-effort extraction
         }
 
         return nil
     }
 
-    /// Posts notification that auth state changed
+    /// Extracts a CSRF token from a parsed AO3 HTML document's `<meta name="csrf-token">` tag.
+    private static func extractCSRFToken(from document: Document) -> String? {
+        guard let metaTag = try? document.select("meta[name=csrf-token]").first(),
+              let token = try? metaTag.attr("content"),
+              !token.isEmpty else {
+            return nil
+        }
+        return token
+    }
+
+    /// Extracts `<username>` from a `/users/<username>` URL or path string.
+    private static func extractUsername(fromPath path: String) -> String? {
+        let range = NSRange(path.startIndex..., in: path)
+        guard let match = usersPathRegex.firstMatch(in: path, range: range),
+              let captureRange = Range(match.range(at: 1), in: path) else {
+            return nil
+        }
+        let raw = String(path[captureRange])
+        // Ignore non-user routes such as /users/login or /users/logout
+        if raw == "login" || raw == "logout" || raw == "new" {
+            return nil
+        }
+        return raw.removingPercentEncoding ?? raw
+    }
+
+    private static func firstCaptureGroup(matching regex: NSRegularExpression, in text: String) -> String? {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range) else { return nil }
+        for group in 1..<match.numberOfRanges {
+            if let captureRange = Range(match.range(at: group), in: text) {
+                let value = String(text[captureRange])
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
+    }
+
+    private func setLoggedIn(username: String) {
+        if case .loggedIn(let existing) = state, existing != username {
+            cachedPseudID = nil
+        }
+        state = .loggedIn(username: username)
+    }
+
     private func postAuthStateChanged() {
         Task { @MainActor in
             NotificationCenter.default.post(name: .ao3AuthStateChanged, object: nil)
         }
     }
 
-    /// Posts notification that session expired (subset of state changed)
     private func postSessionExpired() {
         Task { @MainActor in
             NotificationCenter.default.post(name: .ao3SessionExpired, object: nil)
@@ -485,78 +549,39 @@ public actor AO3Auth {
         }
     }
 
-    private func extractCSRFToken() async throws -> String {
-        let (data, statusCode) = try await AO3Utils.syncRequest(Self.loginURL)
-
-        guard statusCode == 200 else {
-            throw AO3Exception.invalidStatusCode(statusCode, "Failed to load login page")
-        }
-
-        guard let body = String(data: data, encoding: .utf8) else {
-            throw AO3Exception.noBodyReturned
-        }
-
-        let document = try SwiftSoup.parse(body)
-
-        // Find the authenticity_token input
-        guard let tokenInput = try document.select("input[name=authenticity_token]").first(),
-              let token = try? tokenInput.attr("value"),
-              !token.isEmpty else {
-            throw AO3Exception.csrfTokenNotFound
-        }
-
-        return token
-    }
-
     private func checkSessionFromCookies() async -> String? {
-        // Make a quick request to check if we're logged in
         do {
-            let (data, statusCode) = try await AO3Utils.syncRequest("https://archiveofourown.org")
-
-            guard statusCode == 200,
-                  let body = String(data: data, encoding: .utf8) else {
+            let response = try await AO3Utils.get(AO3Utils.baseURL)
+            guard response.statusCode == 200,
+                  let body = String(data: response.data, encoding: .utf8) else {
                 return nil
             }
-
             let document = try SwiftSoup.parse(body)
-
-            // Use the shared username extraction logic
-            if let username = try extractUsernameFromPage(document) {
-                return username
+            if let token = Self.extractCSRFToken(from: document) {
+                csrfToken = token
             }
-
+            return Self.extractUsername(from: document)
         } catch {
             return nil
         }
-
-        return nil
     }
 
-    private func hasAO3Cookies() -> Bool {
-        guard let cookies = HTTPCookieStorage.shared.cookies(for: URL(string: "https://\(Self.ao3Domain)")!) else {
-            return false
-        }
-
-        // Look for session-related cookies
-        return cookies.contains { cookie in
-            cookie.name == "_otwarchive_session" || cookie.name == "user_credentials"
-        }
+    /// Checks whether AO3 authentication cookies exist.
+    /// Note: AO3 requires `user_credentials=1` alongside `_otwarchive_session` for logged-in sessions.
+    private func hasSessionCookies() -> Bool {
+        let cookies = getAO3Cookies()
+        return cookies.contains { $0.name == "user_credentials" || $0.name == "_otwarchive_session" }
     }
 
     private func clearAO3Cookies() {
-        guard let url = URL(string: "https://\(Self.ao3Domain)"),
-              let cookies = HTTPCookieStorage.shared.cookies(for: url) else {
-            return
-        }
-
-        for cookie in cookies {
+        for cookie in getAO3Cookies() {
             HTTPCookieStorage.shared.deleteCookie(cookie)
         }
     }
 
     // MARK: - Cookie Inspection (for debugging)
 
-    /// Returns all AO3-related cookies for debugging purposes
+    /// Returns all AO3-related cookies for debugging purposes.
     public func getAO3Cookies() -> [HTTPCookie] {
         guard let url = URL(string: "https://\(Self.ao3Domain)"),
               let cookies = HTTPCookieStorage.shared.cookies(for: url) else {
@@ -569,83 +594,70 @@ public actor AO3Auth {
 // MARK: - Convenience Extensions on AO3
 
 public extension AO3 {
-    /// The current authentication state
+    /// The current authentication state.
     static var authState: AO3AuthState {
         get async {
             await AO3Auth.shared.state
         }
     }
 
-    /// Logs in to AO3 with the given credentials
-    /// - Parameters:
-    ///   - username: The username or email
-    ///   - password: The password
-    ///   - rememberMe: Whether to persist the session
+    /// Logs in to AO3 with the given credentials.
     static func login(username: String, password: String, rememberMe: Bool = true) async throws {
         try await AO3Auth.shared.login(username: username, password: password, rememberMe: rememberMe)
     }
 
-    /// Logs out from AO3
+    /// Logs out from AO3.
     static func logout() async {
         await AO3Auth.shared.logout()
     }
 
-    /// Checks if there's an existing valid session
-    /// - Returns: The current auth state
+    /// Checks if there's an existing valid session.
     @discardableResult
     static func checkSession() async -> AO3AuthState {
         await AO3Auth.shared.checkExistingSession()
     }
 
-    /// Validates the current session from a parsed HTML page.
-    /// Call this after parsing any AO3 page to passively detect session expiration.
+    /// Passively validates the session from a parsed HTML page.
+    /// Skips all DOM scanning immediately when logged out.
     static func validateSession(from document: Document) async {
-        // Extract username outside the actor boundary to avoid Sendable issues
+        guard await AO3Auth.shared.isLoggedIn else { return }
         let username = AO3Auth.extractUsername(from: document)
         await AO3Auth.shared.validateSessionWithUsername(username)
     }
 
     // MARK: - Bookmarks
 
-    /// Creates a bookmark for a work on AO3
-    /// - Parameter bookmark: The bookmark data to create
-    /// - Returns: The result of the bookmark operation
-    /// - Throws: AO3Exception if not authenticated or if the request fails
+    /// Creates a bookmark for a work on AO3.
     @discardableResult
     static func createBookmark(_ bookmark: AO3Bookmark) async throws -> AO3BookmarkResult {
         try await AO3Auth.shared.createBookmark(bookmark)
     }
 
-    /// Creates a simple bookmark for a work (no notes/tags, public, not a rec)
-    /// - Parameter workID: The work ID to bookmark
-    /// - Returns: The result of the bookmark operation
-    /// - Throws: AO3Exception if not authenticated or if the request fails
+    /// Creates a simple bookmark for a work (no notes/tags, public, not a rec).
     @discardableResult
     static func bookmarkWork(_ workID: Int) async throws -> AO3BookmarkResult {
         try await createBookmark(AO3Bookmark(workID: workID))
     }
 
-    /// Deletes a bookmark for a work
-    /// - Parameter workID: The work ID to remove the bookmark from
-    /// - Throws: AO3Exception if not authenticated or if the request fails
+    /// Deletes a bookmark for a work.
     static func deleteBookmark(workID: Int) async throws {
         try await AO3Auth.shared.deleteBookmark(workID: workID)
     }
-    
-    /// Leave kudos on a work
-    /// - Parameters:
-    ///   - workID: The ID of the work
-    /// - Returns: True if kudos were left successfully or were already left
-    /// - Note: This method automatically fetches a fresh CSRF token before making the request
+
+    /// Leaves kudos on a work via `POST /kudos.js`.
     @discardableResult
     static func leaveKudos(workID: Int) async throws -> Bool {
         try await AO3Auth.shared.leaveKudos(workID: workID)
     }
 
-    /// Refreshes the stored CSRF token by fetching the AO3 homepage
-    /// - Returns: The fresh CSRF token
+    /// Refreshes the stored CSRF token via `/token_dispenser.json`.
     @discardableResult
     static func refreshCSRFToken() async throws -> String {
         try await AO3Auth.shared.refreshCSRFToken()
+    }
+
+    /// Records a work hit via `POST /works/:id/hit_count.json` (deduplicated once per work per AO3 day).
+    static func recordHit(workID: Int) async {
+        await AO3Auth.shared.recordHit(workID: workID)
     }
 }

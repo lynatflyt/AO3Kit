@@ -2,7 +2,7 @@
 //  AO3BlurbParser.swift
 //  AO3Kit
 //
-//  Reusable parser for work blurb data across different contexts
+//  Reusable parser for work blurb data across search, history, user works, and bookmarks.
 //
 
 import Foundation
@@ -17,35 +17,25 @@ internal struct BookmarkMetadata {
     let isRec: Bool
 }
 
-/// Parses work blurb data from HTML elements
-/// This is the core parser used by AO3SearchResultParser and AO3BookmarkParser
+/// Parses work blurb data from AO3 listing HTML elements.
 internal struct AO3BlurbParser {
-    // Static date formatter to avoid expensive re-initialization
-    private static let dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "dd MMM yyyy"
-        return formatter
-    }()
+    private static let updatedAtRegex = try! NSRegularExpression(pattern: #"updated_at=(\d+)"#)
 
-    /// Parse base blurb data common to all contexts
-    /// - Parameters:
-    ///   - element: The blurb HTML element
-    ///   - workID: The work ID (already extracted by the caller)
-    /// - Returns: An AO3WorkBlurb with parsed data
+    /// Parses common blurb metadata into an `AO3WorkBlurb`.
     func parseBlurb(_ element: Element, workID: Int) throws -> AO3WorkBlurb {
-        let title = try parseTitle(from: element)
-        let authors = try parseAuthors(from: element)
-        let fandom = try parseFandom(from: element)
-        let (rating, warning, category) = parseRequiredTags(from: element)
-        let relationships = try parseRelationships(from: element)
-        let characters = try parseCharacters(from: element)
-        let additionalTags = try parseAdditionalTags(from: element)
+        let header = try element.select("div.header.module").first()
+        let heading = try (header ?? element).select("h4.heading").first()
+
+        let title = try parseTitle(from: heading ?? element)
+        let authors = try parseAuthors(from: heading ?? element)
+        let fandom = try parseFandom(from: header ?? element)
+        let (rating, warning, category) = parseRequiredTags(from: header ?? element)
+        let (relationships, characters, additionalTags) = parseTags(from: element)
         let language = try parseLanguage(from: element)
         let summary = try parseSummary(from: element)
         let stats = parseStats(from: element)
-        let published = parsePublishedDate(from: element)
-        let updated = parseWorkUpdateDate(from: element, fallback: published)
+        let published = parsePublishedDate(from: header ?? element)
+        let updated = parseWorkUpdateDate(from: header, fallback: published)
 
         return AO3WorkBlurb(
             id: workID,
@@ -66,16 +56,15 @@ internal struct AO3BlurbParser {
         )
     }
 
-    /// Parse history-specific data (last visited date)
-    /// - Parameter element: The blurb HTML element
-    /// - Returns: The last visited date, or nil if not present
+    /// Parses history-specific "Last visited" date from a reading blurb.
     func parseHistoryDate(_ element: Element) -> Date? {
         do {
-            if let viewedHeading = (try element.select("h4.viewed.heading")).first(),
-               let dateTextRange = try viewedHeading.text().range(of: "Last visited: ") {
-                let dateString = try String(viewedHeading.text()[dateTextRange.upperBound...])
-                    .prefix(11) // "dd MMM yyyy" is 11 chars
-                return Self.dateFormatter.date(from: String(dateString))
+            if let viewedHeading = try element.select("h4.viewed.heading").first() {
+                let text = try viewedHeading.text()
+                if let range = text.range(of: "Last visited: ") {
+                    let dateString = String(text[range.upperBound...].prefix(11))
+                    return AO3DateParser.shared.parseBlurbDate(dateString)
+                }
             }
         } catch {
             // lastVisitedDate is optional
@@ -83,37 +72,28 @@ internal struct AO3BlurbParser {
         return nil
     }
 
-    /// Parse bookmark-specific data
-    /// - Parameter element: The bookmark blurb HTML element
-    /// - Returns: Bookmark metadata
+    /// Parses bookmark-specific metadata from a bookmark blurb.
     func parseBookmarkData(_ element: Element) -> BookmarkMetadata {
-        var notes: String? = nil
+        var notes: String?
         var tags: [String] = []
-        var date: Date? = nil
+        var date: Date?
         var isPrivate = false
         var isRec = false
 
         do {
-            // Bookmark notes
             if let notesElement = try element.select("blockquote.userstuff.notes").first() {
                 notes = try notesElement.text()
             }
 
-            // Bookmark tags
-            let tagElements = try element.select("ul.meta.tags.commas li a.tag")
-            tags = try tagElements.array().map { try $0.text() }
+            tags = try element.select("ul.meta.tags.commas li a.tag").map { try $0.text() }
 
-            // Bookmark date
             if let dateElement = try element.select("p.datetime").array().last {
-                let dateText = try dateElement.text()
-                date = Self.dateFormatter.date(from: dateText)
+                date = AO3DateParser.shared.parseBlurbDate(try dateElement.text())
             }
 
-            // Private/Rec status from bookmark meta
             let metaText = try element.select("p.status").text().lowercased()
             isPrivate = metaText.contains("private")
             isRec = metaText.contains("rec")
-
         } catch {
             // Use defaults
         }
@@ -129,25 +109,26 @@ internal struct AO3BlurbParser {
 
     // MARK: - Private Parsing Helpers
 
-    private func parseTitle(from blurb: Element) throws -> String {
-        if let titleLink = try blurb.select("h4.heading a").first() {
-            let href = try titleLink.attr("href")
+    private func parseTitle(from scope: Element) throws -> String {
+        for link in try scope.select("a") {
+            let href = try link.attr("href")
             if href.contains("/works/") {
-                return try titleLink.text()
+                return try link.text()
             }
         }
         return ""
     }
 
-    private func parseAuthors(from blurb: Element) throws -> [AO3User] {
-        let authorLinks = try blurb.select("h4.heading a[rel=author]")
+    private func parseAuthors(from scope: Element) throws -> [AO3User] {
+        let authorLinks = try scope.select("a[rel=author]")
         var parsedAuthors: [AO3User] = []
+        parsedAuthors.reserveCapacity(authorLinks.size())
 
         for link in authorLinks {
             let authorText = try link.text()
-            // Check for pseud format: "name (username)"
             if let parenStart = authorText.firstIndex(of: "("),
-               let parenEnd = authorText.firstIndex(of: ")") {
+               let parenEnd = authorText.firstIndex(of: ")"),
+               parenStart < parenEnd {
                 let pseud = String(authorText[..<parenStart]).trimmingCharacters(in: .whitespaces)
                 let username = String(authorText[authorText.index(after: parenStart)..<parenEnd])
                 parsedAuthors.append(AO3User(username: username, pseud: pseud, lightweight: true))
@@ -158,44 +139,33 @@ internal struct AO3BlurbParser {
         return parsedAuthors
     }
 
-    private func parseFandom(from blurb: Element) throws -> String {
-        if let fandomTag = try blurb.select("h5.fandoms a.tag").first() {
-            return try fandomTag.text()
-        }
-        return ""
+    private func parseFandom(from scope: Element) throws -> String {
+        try scope.select("h5.fandoms a.tag").first()?.text() ?? ""
     }
 
-    private func parseRequiredTags(from blurb: Element) -> (AO3Rating, AO3Warning, AO3Category) {
+    private func parseRequiredTags(from scope: Element) -> (AO3Rating, AO3Warning, AO3Category) {
         var rating: AO3Rating = .notRated
         var warning: AO3Warning = .none
         var category: AO3Category = .none
 
         do {
-            // Rating
-            if let ratingSpan = try blurb.select("span.rating").first() {
-                let ratingText = try ratingSpan.text()
-                rating = AO3Rating.byValue(ratingText)
-            } else if let ratingSpan = try blurb.select("ul.required-tags li").first()?.select("span").first() {
-                let ratingText = try ratingSpan.attr("title")
-                rating = AO3Rating.byValue(ratingText)
-            }
-
-            // Warnings
-            if let warningSpan = try blurb.select("span.warnings").first() {
-                let warningText = try warningSpan.text()
-                warning = AO3Warning.byValue(warningText)
-            } else if let warningLi = try blurb.select("ul.required-tags li").array().dropFirst().first {
-                let warningText = try warningLi.select("span").first()?.attr("title") ?? ""
-                warning = AO3Warning.byValue(warningText)
-            }
-
-            // Category
-            if let categorySpan = try blurb.select("span.category").first() {
-                let categoryText = try categorySpan.text()
-                category = (try? AO3Category.byValue(categoryText)) ?? .none
-            } else if let categoryLi = try blurb.select("ul.required-tags li").array().dropFirst(2).first {
-                let categoryText = try categoryLi.select("span").first()?.attr("title") ?? ""
-                category = (try? AO3Category.byValue(categoryText)) ?? .none
+            if let requiredUL = try scope.select("ul.required-tags").first() {
+                let items = try requiredUL.select("li").array()
+                if items.count > 0, let span = try items[0].select("span").first() {
+                    let text = try span.text()
+                    let title = try span.attr("title")
+                    rating = AO3Rating.byValue(text.isEmpty ? title : text)
+                }
+                if items.count > 1, let span = try items[1].select("span").first() {
+                    let text = try span.text()
+                    let title = try span.attr("title")
+                    warning = AO3Warning.byValue(text.isEmpty ? title : text)
+                }
+                if items.count > 2, let span = try items[2].select("span").first() {
+                    let text = try span.text()
+                    let title = try span.attr("title")
+                    category = AO3Category.byValue(text.isEmpty ? title : text)
+                }
             }
         } catch {
             // Use defaults
@@ -204,78 +174,78 @@ internal struct AO3BlurbParser {
         return (rating, warning, category)
     }
 
-    private func parseRelationships(from blurb: Element) throws -> [String] {
-        let relationshipTags = try blurb.select("li.relationships a.tag")
-        return try relationshipTags.array().map { try $0.text() }
-    }
+    /// Parses relationships, characters, and freeforms in a single pass over `ul.tags`.
+    private func parseTags(from blurb: Element) -> ([String], [String], [String]) {
+        var relationships: [String] = []
+        var characters: [String] = []
+        var freeforms: [String] = []
 
-    private func parseCharacters(from blurb: Element) throws -> [String] {
-        let characterTags = try blurb.select("li.characters a.tag")
-        return try characterTags.array().map { try $0.text() }
-    }
+        do {
+            guard let tagsUL = try blurb.select("ul.tags").first() else {
+                return ([], [], [])
+            }
+            for li in try tagsUL.select("li") {
+                let className = try li.className()
+                guard let tagText = try li.select("a.tag").first()?.text() else { continue }
+                if className.contains("relationships") {
+                    relationships.append(tagText)
+                } else if className.contains("characters") {
+                    characters.append(tagText)
+                } else if className.contains("freeforms") {
+                    freeforms.append(tagText)
+                }
+            }
+        } catch {
+            // Return whatever was parsed
+        }
 
-    private func parseAdditionalTags(from blurb: Element) throws -> [String] {
-        let freeformTags = try blurb.select("li.freeforms a.tag")
-        return try freeformTags.array().map { try $0.text() }
+        return (relationships, characters, freeforms)
     }
 
     private func parseLanguage(from blurb: Element) throws -> String {
-        if let langDD = try blurb.select("dd.language").first() {
-            return try langDD.text()
-        }
-        return "English"
+        try blurb.select("dd.language").first()?.text() ?? "English"
     }
 
     private func parseSummary(from blurb: Element) throws -> String {
-        if let summaryBlock = try blurb.select("blockquote.userstuff.summary").first() {
-            let paragraphs = try summaryBlock.select("p")
-            if !paragraphs.isEmpty() {
-                return try paragraphs.array().map { try $0.text() }.joined(separator: "\n")
-            } else {
-                return try summaryBlock.text()
-            }
+        guard let summaryBlock = try blurb.select("blockquote.userstuff.summary").first() else {
+            return ""
         }
-        return ""
+        let paragraphs = try summaryBlock.select("p")
+        if !paragraphs.isEmpty() {
+            return try paragraphs.map { try $0.text() }.joined(separator: "\n")
+        }
+        return try summaryBlock.text()
     }
 
     private func parseStats(from blurb: Element) -> AO3WorkStats {
         var words = 0
         var chapters = "1/1"
-        var kudos: Int? = nil
-        var hits: Int? = nil
-        var bookmarks: Int? = nil
-        var comments: Int? = nil
+        var kudos: Int?
+        var hits: Int?
+        var bookmarks: Int?
+        var comments: Int?
 
         do {
-            let statsDL = try blurb.select("dl.stats")
-
-            if let wordsDD = try statsDL.select("dd.words").first() {
-                let wordText = try wordsDD.text().replacingOccurrences(of: ",", with: "")
-                words = Int(wordText) ?? 0
-            }
-
-            if let chaptersDD = try statsDL.select("dd.chapters").first() {
-                chapters = try chaptersDD.text()
-            }
-
-            if let kudosDD = try statsDL.select("dd.kudos").first() {
-                let kudosText = try kudosDD.text().replacingOccurrences(of: ",", with: "")
-                kudos = Int(kudosText)
-            }
-
-            if let hitsDD = try statsDL.select("dd.hits").first() {
-                let hitsText = try hitsDD.text().replacingOccurrences(of: ",", with: "")
-                hits = Int(hitsText)
-            }
-
-            if let bookmarksDD = try statsDL.select("dd.bookmarks").first() {
-                let bookmarksText = try bookmarksDD.text().replacingOccurrences(of: ",", with: "")
-                bookmarks = Int(bookmarksText)
-            }
-
-            if let commentsDD = try statsDL.select("dd.comments").first() {
-                let commentsText = try commentsDD.text().replacingOccurrences(of: ",", with: "")
-                comments = Int(commentsText)
+            if let statsDL = try blurb.select("dl.stats").first() {
+                for dd in try statsDL.select("dd") {
+                    let className = try dd.className()
+                    switch className {
+                    case "words":
+                        words = parseInteger(try dd.text()) ?? 0
+                    case "chapters":
+                        chapters = try dd.text()
+                    case "kudos":
+                        kudos = parseInteger(try dd.text())
+                    case "hits":
+                        hits = parseInteger(try dd.text())
+                    case "bookmarks":
+                        bookmarks = parseInteger(try dd.text())
+                    case "comments":
+                        comments = parseInteger(try dd.text())
+                    default:
+                        break
+                    }
+                }
             }
         } catch {
             // Use defaults
@@ -291,34 +261,34 @@ internal struct AO3BlurbParser {
         )
     }
 
-    private func parsePublishedDate(from blurb: Element) -> Date {
-        do {
-            if let dateP = try blurb.select("p.datetime").first() {
-                let dateText = try dateP.text()
-                if let date = Self.dateFormatter.date(from: dateText) {
-                    return date
-                }
-            }
-        } catch {
-            // Use current date as default
+    private func parseInteger(_ raw: String) -> Int? {
+        Int(raw.replacingOccurrences(of: ",", with: "").trimmingCharacters(in: .whitespaces))
+    }
+
+    private func parsePublishedDate(from scope: Element) -> Date {
+        if let dateP = try? scope.select("p.datetime").first(),
+           let dateText = try? dateP.text(),
+           let date = AO3DateParser.shared.parseBlurbDate(dateText) {
+            return date
         }
         return Date()
     }
 
-    private func parseWorkUpdateDate(from blurb: Element, fallback: Date) -> Date {
-        do {
-            if let headerModule = (try blurb.select("div.header.module")).first(),
-               let commentNode = headerModule.childNode(0) as? Comment {
+    private func parseWorkUpdateDate(from headerModule: Element?, fallback: Date) -> Date {
+        guard let headerModule, headerModule.childNodeSize() > 0 else {
+            return fallback
+        }
+        for child in headerModule.getChildNodes() {
+            if let commentNode = child as? Comment {
                 let commentText = commentNode.getData()
-                let regex = try NSRegularExpression(pattern: "updated_at=(\\d+)")
-                if let match = regex.firstMatch(in: commentText, range: NSRange(commentText.startIndex..., in: commentText)),
-                   let range = Range(match.range(at: 1), in: commentText),
-                   let timestamp = TimeInterval(commentText[range]) {
+                let range = NSRange(commentText.startIndex..., in: commentText)
+                if let match = Self.updatedAtRegex.firstMatch(in: commentText, range: range),
+                   let captureRange = Range(match.range(at: 1), in: commentText),
+                   let timestamp = TimeInterval(commentText[captureRange]) {
                     return Date(timeIntervalSince1970: timestamp)
                 }
+                break
             }
-        } catch {
-            // Use fallback
         }
         return fallback
     }

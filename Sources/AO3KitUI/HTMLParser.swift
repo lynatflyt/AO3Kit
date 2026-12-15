@@ -1,30 +1,46 @@
 import Foundation
 import SwiftSoup
 
-/// Converts HTML string to HTMLNode tree
+/// Converts AO3 chapter/notes HTML strings into an `HTMLNode` tree.
 public struct HTMLParser: Sendable {
+    private static let blockTags: Set<String> = [
+        "p", "div", "blockquote", "pre", "ul", "ol", "li",
+        "h1", "h2", "h3", "h4", "h5", "h6", "hr", "details",
+        "table", "figure", "section", "article", "header", "footer"
+    ]
 
-    /// Parse HTML string into intermediate representation
+    private static let ao3StructuralClasses: Set<String> = [
+        "chapter", "preface", "group", "userstuff", "module",
+        "end", "endnotes", "byline", "landmark", "wrapper",
+        "meta", "tags", "stats", "series", "associations", "children",
+        "parent", "work", "header", "footer", "nav", "navigation"
+    ]
+
+    /// Parses an HTML fragment into an array of `HTMLNode`s.
     public static func parse(_ html: String, workSkin: WorkSkin = WorkSkin()) throws -> [HTMLNode] {
-        // Wrap in a uniquely-identified div to ensure we get the right root
-        let wrappedHTML = "<div id=\"ao3kit-parser-root\">\(html)</div>"
-        let document = try SwiftSoup.parse(wrappedHTML)
-        guard let root = try document.select("#ao3kit-parser-root").first() else {
-            return []
-        }
-
-        return try parseChildElements(of: root, style: TextStyle(), workSkin: workSkin)
+        guard !html.isEmpty else { return [] }
+        let document = try SwiftSoup.parseBodyFragment(html)
+        guard let body = document.body() else { return [] }
+        return try parseChildElements(of: body, style: TextStyle(), workSkin: workSkin)
     }
 
-    /// Parse direct child elements of a container, respecting webContent boundaries
-    private static func parseChildElements(of container: Element, style: TextStyle, workSkin: WorkSkin) throws -> [HTMLNode] {
-        var nodes: [HTMLNode] = []
+    // MARK: - Recursive Parsing
 
-        for child in container.getChildNodes() {
+    private static func parseChildElements(
+        of container: Element,
+        style: TextStyle,
+        workSkin: WorkSkin
+    ) throws -> [HTMLNode] {
+        var nodes: [HTMLNode] = []
+        let children = container.getChildNodes()
+        nodes.reserveCapacity(children.count)
+
+        for child in children {
             if let element = child as? Element {
                 nodes.append(contentsOf: try parseElement(element, style: style, workSkin: workSkin))
             } else if let textNode = child as? TextNode {
-                let text = textNode.text().trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = normalizeWhitespace(textNode.getWholeText())
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty {
                     nodes.append(.text(text))
                 }
@@ -34,39 +50,58 @@ public struct HTMLParser: Sendable {
         return nodes
     }
 
-    /// Parse a single element recursively
-    private static func parseElement(_ element: Element, style: TextStyle, workSkin: WorkSkin) throws -> [HTMLNode] {
+    private static func parseElement(
+        _ element: Element,
+        style: TextStyle,
+        workSkin: WorkSkin
+    ) throws -> [HTMLNode] {
         let tag = element.tagName().lowercased()
+        let rawClassName = (try? element.className()) ?? ""
+        let classes = rawClassName.isEmpty ? [] : rawClassName.split(separator: " ").map(String.init)
 
-        // Skip AO3 landmark elements (screen-reader-only, hidden via CSS on AO3)
-        if let className = try? element.className(), className.contains("landmark") {
+        // Skip AO3 screen-reader landmark headings
+        if classes.contains("landmark") {
             return []
         }
 
         switch tag {
-        // Block elements
+        // MARK: Block elements
         case "p":
-            return [.paragraph(children: try parseChildren(element, style: style, workSkin: workSkin))]
+            // Route paragraphs with rich work-skin layout classes (e.g. text message bubbles, letters)
+            // to WKWebView fallback so author styling renders accurately.
+            if workSkin.requiresWebLayout(forClasses: classes) {
+                return [.webContent(rawHTML: try element.outerHtml(), elementType: .workSkinBlock)]
+            }
+
+            var pStyle = style
+            applyWorkSkinInlineStyle(classes: classes, workSkin: workSkin, to: &pStyle)
+
+            let alignment = resolveAlignment(element: element, classes: classes, workSkin: workSkin)
+            let children = try parseChildren(element, style: pStyle, workSkin: workSkin)
+            return [.paragraph(children: children, alignment: alignment)]
 
         case "h1", "h2", "h3", "h4", "h5", "h6":
+            if workSkin.requiresWebLayout(forClasses: classes) {
+                return [.webContent(rawHTML: try element.outerHtml(), elementType: .workSkinBlock)]
+            }
             let level = Int(tag.dropFirst()) ?? 1
             return [.heading(level: level, children: try parseChildren(element, style: style, workSkin: workSkin))]
 
         case "blockquote":
+            if workSkin.requiresWebLayout(forClasses: classes) {
+                return [.webContent(rawHTML: try element.outerHtml(), elementType: .workSkinBlock)]
+            }
             return [.blockquote(children: try parseChildren(element, style: style, workSkin: workSkin))]
 
         case "pre":
-            // Check if it contains a <code> child
             if let codeElement = try? element.select("code").first() {
                 let codeText = try codeElement.text()
                 let language = try? codeElement.attr("class").replacingOccurrences(of: "language-", with: "")
                 return [.codeBlock(code: codeText, language: language?.isEmpty == false ? language : nil)]
-            } else {
-                return [.preformatted(text: try element.text())]
             }
+            return [.preformatted(text: try element.text())]
 
         case "code":
-            // Inline code
             var codeStyle = style
             codeStyle.isCode = true
             return [.formatted(children: try parseChildren(element, style: codeStyle, workSkin: workSkin), style: codeStyle)]
@@ -87,65 +122,58 @@ public struct HTMLParser: Sendable {
             return [.list(ordered: true, items: items)]
 
         case "li":
-            // Usually handled by ul/ol, but support standalone
             return [.listItem(children: try parseChildren(element, style: style, workSkin: workSkin))]
 
         case "div":
-            // Check if this is an AO3 structural div (parse inside) or a work-skin styled div (webContent)
-            let className = (try? element.className()) ?? ""
+            let lowerClasses = Set(classes.map { $0.lowercased() })
 
-            // Skip metadata containers that are already parsed into separate fields
-            // (summary, notes) - these should not appear inline in chapter content
-            let divClasses = Set(className.split(separator: " ").map { String($0).lowercased() })
-            let metadataContainers: [Set<String>] = [
-                ["notes", "module"],
-                ["summary", "module"]
-            ]
-            if metadataContainers.contains(where: { $0.isSubset(of: divClasses) }) {
+            // Skip AO3 summary/notes modules if they appear inside a full document
+            if lowerClasses.contains("module") && (lowerClasses.contains("notes") || lowerClasses.contains("summary")) {
                 return []
             }
 
-            // AO3 structural classes - these are containers, parse inside them
-            let ao3StructuralClasses = [
-                "chapter", "preface", "group", "userstuff", "module",
-                "end", "endnotes", "byline", "landmark", "wrapper",
-                "meta", "tags", "stats", "series", "associations", "children",
-                "parent", "work", "header", "footer", "nav", "navigation"
-            ]
+            let isStructuralDiv = classes.isEmpty || lowerClasses.allSatisfy { ao3StructuralClasses.contains($0) }
 
-            // Check if ALL of the div's classes are AO3 structural classes
-            let isStructuralDiv = !divClasses.isEmpty && divClasses.allSatisfy { divClass in
-                ao3StructuralClasses.contains(where: { divClass.contains($0) })
-            }
-
-            if isStructuralDiv || className.isEmpty {
-                // This is a structural container or unstyled div - parse its children
-                return try parseChildElements(of: element, style: style, workSkin: workSkin)
-            } else {
-                // This is a work-skin styled div (like wpp, article, etc.) - capture as webContent
-                let rawHTML = try element.outerHtml()
-                return [.webContent(rawHTML: rawHTML, elementType: .unknownBlock)]
-            }
-
-        case "details":
-            let summary = try element.select("> summary").first()
-            let summaryNodes = summary != nil ? try parseChildren(summary!, style: style, workSkin: workSkin) : [.text("Details")]
-
-            // Get all children except summary
-            var contentNodes: [HTMLNode] = []
-            for child in element.getChildNodes() {
-                if let elem = child as? Element, elem.tagName() != "summary" {
-                    contentNodes.append(contentsOf: try parseElement(elem, style: style, workSkin: workSkin))
+            // Only route to WKWebView when there is actually a work skin styling this div
+            if !isStructuralDiv && workSkin.rawCSS != nil {
+                if workSkin.requiresWebLayout(forClasses: classes) || !classes.isEmpty {
+                    return [.webContent(rawHTML: try element.outerHtml(), elementType: .workSkinBlock)]
                 }
             }
 
+            var divStyle = style
+            applyWorkSkinInlineStyle(classes: classes, workSkin: workSkin, to: &divStyle)
+            let alignAttr = try? element.attr("align")
+            let children = try parseChildElements(of: element, style: divStyle, workSkin: workSkin)
+
+            if let alignAttr, !alignAttr.isEmpty {
+                return [.div(children: children, attributes: ["align": alignAttr])]
+            }
+            if let skinAlignment = classes.compactMap({ workSkin.alignment(for: $0) }).first {
+                return [.div(children: children, attributes: ["align": skinAlignment.htmlAlignString])]
+            }
+            return children
+
+        case "center":
+            let children = try parseChildElements(of: element, style: style, workSkin: workSkin)
+            return [.div(children: children, attributes: ["align": "center"])]
+
+        case "details":
+            let summary = try element.select("> summary").first()
+            let summaryNodes = try summary.map { try parseChildren($0, style: style, workSkin: workSkin) } ?? [.text("Details")]
+
+            var contentNodes: [HTMLNode] = []
+            for child in element.getChildNodes() {
+                if let elem = child as? Element, elem.tagName().lowercased() != "summary" {
+                    contentNodes.append(contentsOf: try parseElement(elem, style: style, workSkin: workSkin))
+                }
+            }
             return [.details(summary: summaryNodes, content: contentNodes)]
 
         case "summary":
-            // Handled by details
             return try parseChildren(element, style: style, workSkin: workSkin)
 
-        // Inline formatting elements
+        // MARK: Inline formatting
         case "strong", "b":
             var boldStyle = style
             boldStyle.isBold = true
@@ -177,136 +205,90 @@ public struct HTMLParser: Sendable {
             return [.formatted(children: try parseChildren(element, style: subStyle, workSkin: workSkin), style: subStyle)]
 
         case "span":
-            let className = try? element.className()
             var spanStyle = style
+            // Apply explicit work skin color only (never random hash-based neon colors!)
+            applyWorkSkinInlineStyle(classes: classes, workSkin: workSkin, to: &spanStyle)
 
-            // Apply color from work skin if present, otherwise use hash-based fallback
-            if let className = className, !className.isEmpty {
-                if let hexColor = workSkin.color(for: className) {
-                    spanStyle.color = ColorInfo.fromHex(hexColor)
-                } else {
-                    spanStyle.color = ColorInfo.fromClassName(className)
-                }
-            }
-
-            // Check for dir attribute
-            if let dir = try? element.attr("dir"), dir == "rtl" {
+            if let dir = try? element.attr("dir"), dir.lowercased() == "rtl" {
                 spanStyle.isRTL = true
             }
 
             let children = try parseChildren(element, style: spanStyle, workSkin: workSkin)
-
-            // If span has styling (color, RTL), wrap in .formatted to preserve it
-            // Otherwise just return children directly (span is just a container)
-            if spanStyle.color != nil || spanStyle.isRTL {
+            if spanStyle != style {
                 return [.formatted(children: children, style: spanStyle)]
-            } else {
-                return children
             }
+            return children
 
         case "a":
-            let href = try element.attr("href")
+            let href = (try? element.attr("href")) ?? ""
             return [.link(url: href, children: try parseChildren(element, style: style, workSkin: workSkin))]
 
         case "br":
             return [.lineBreak]
 
-        // Semantic elements we can approximate
-        case "cite", "q", "abbr", "var":
-            // Render as italic for semantic emphasis
+        case "cite", "q", "abbr", "var", "dfn":
             var semanticStyle = style
             semanticStyle.isItalic = true
             return [.formatted(children: try parseChildren(element, style: semanticStyle, workSkin: workSkin), style: semanticStyle)]
 
-        case "kbd", "samp":
-            // Render as code (monospace)
+        case "kbd", "samp", "tt":
             var codeStyle = style
             codeStyle.isCode = true
             return [.formatted(children: try parseChildren(element, style: codeStyle, workSkin: workSkin), style: codeStyle)]
 
-        case "small":
-            // Can't easily do small text in attributed string concatenation, just pass through
+        case "small", "big", "mark", "time":
             return try parseChildren(element, style: style, workSkin: workSkin)
 
-        case "big":
-            // Can't easily do big text, pass through
-            return try parseChildren(element, style: style, workSkin: workSkin)
-
-        // Web content elements (rendered via WKWebView)
-        case "table":
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .table)]
-
-        case "thead", "tbody", "tr", "th", "td":
-            // These should be handled by their parent table element
-            // If we encounter them standalone, wrap them
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .table)]
+        // MARK: Web content fallback elements
+        case "table", "thead", "tbody", "tr", "th", "td":
+            return [.webContent(rawHTML: try element.outerHtml(), elementType: .table)]
 
         case "img":
             let src = (try? element.attr("src")) ?? ""
             let alt = try? element.attr("alt")
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .image(src: src, alt: alt))]
+            return [.webContent(rawHTML: try element.outerHtml(), elementType: .image(src: src, alt: alt))]
 
-        case "ruby":
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .ruby)]
-
-        case "rt", "rp":
-            // These should be handled by their parent ruby element
-            // If encountered standalone, treat as web content
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .ruby)]
+        case "ruby", "rt", "rp":
+            return [.webContent(rawHTML: try element.outerHtml(), elementType: .ruby)]
 
         case "figure", "figcaption":
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .figure)]
+            return [.webContent(rawHTML: try element.outerHtml(), elementType: .figure)]
 
         case "embed", "object", "iframe", "video", "audio":
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .embed)]
+            return [.webContent(rawHTML: try element.outerHtml(), elementType: .embed)]
 
         default:
-            // Unknown/unrecognized tag - don't parse inside, just capture as web content
-            let rawHTML = try element.outerHtml()
-            return [.webContent(rawHTML: rawHTML, elementType: .unknownBlock)]
+            return [.webContent(rawHTML: try element.outerHtml(), elementType: .unknownBlock)]
         }
     }
 
-    /// Parse all children of an element
-    private static func parseChildren(_ element: Element, style: TextStyle, workSkin: WorkSkin) throws -> [HTMLNode] {
+    private static func parseChildren(
+        _ element: Element,
+        style: TextStyle,
+        workSkin: WorkSkin
+    ) throws -> [HTMLNode] {
         var result: [HTMLNode] = []
         let children = element.getChildNodes()
-        let parentTag = element.tagName().lowercased()
-        let parentIsBlock = isBlockTag(parentTag)
+        result.reserveCapacity(children.count)
+
+        let parentIsBlock = blockTags.contains(element.tagName().lowercased())
 
         for (index, child) in children.enumerated() {
             if let textNode = child as? TextNode {
-                // Use getWholeText() to preserve whitespace at boundaries between elements
-                // e.g., "This is <b>bold</b> text" should keep spaces around "bold"
-                var text = textNode.getWholeText()
+                let text = normalizeWhitespace(textNode.getWholeText())
+                if text.isEmpty { continue }
 
-                // Normalize excessive whitespace (newlines, multiple spaces) to single space
-                text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-
-                // Skip whitespace-only text nodes that are just formatting whitespace
-                // ONLY for block-level parents - inline elements (span, em, etc.) preserve trailing spaces
                 if text == " " && parentIsBlock {
                     let isFirst = index == 0
                     let isLast = index == children.count - 1
-
-                    // Check if adjacent to block-level elements
                     let prevIsBlock = index > 0 && isBlockElement(children[index - 1])
                     let nextIsBlock = index < children.count - 1 && isBlockElement(children[index + 1])
-
-                    // Skip if it's just formatting whitespace around blocks or at boundaries of block parents
                     if isFirst || isLast || prevIsBlock || nextIsBlock {
                         continue
                     }
                 }
 
-                if !text.isEmpty && text != " " || (text == " " && !result.isEmpty) {
+                if text != " " || !result.isEmpty {
                     result.append(.text(text))
                 }
             } else if let elem = child as? Element {
@@ -317,36 +299,72 @@ public struct HTMLParser: Sendable {
         return result
     }
 
-    /// Check if a tag name is a block-level element
-    private static func isBlockTag(_ tag: String) -> Bool {
-        let blockTags = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "ul", "ol", "li", "hr", "table", "details", "figure", "article", "section", "header", "footer", "nav", "main", "aside"]
-        return blockTags.contains(tag)
+    // MARK: - Helpers
+
+    /// Fast O(n) ASCII/Unicode whitespace collapse (replaces per-text-node regex compilation).
+    private static func normalizeWhitespace(_ input: String) -> String {
+        var output = String()
+        output.reserveCapacity(input.count)
+        var lastWasSpace = false
+
+        for scalar in input.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !lastWasSpace {
+                    output.append(" ")
+                    lastWasSpace = true
+                }
+            } else {
+                output.unicodeScalars.append(scalar)
+                lastWasSpace = false
+            }
+        }
+        return output
     }
 
-    /// Check if a node is a block-level element
+    private static func applyWorkSkinInlineStyle(classes: [String], workSkin: WorkSkin, to style: inout TextStyle) {
+        for className in classes {
+            if let hexColor = workSkin.color(for: className) {
+                style.color = ColorInfo.fromHex(hexColor)
+                break
+            }
+        }
+    }
+
+    private static func resolveAlignment(
+        element: Element,
+        classes: [String],
+        workSkin: WorkSkin
+    ) -> AO3TextAlignment? {
+        if let alignAttr = try? element.attr("align"), !alignAttr.isEmpty {
+            switch alignAttr.lowercased() {
+            case "center": return .center
+            case "right": return .trailing
+            case "left": return .leading
+            case "justify": return .justified
+            default: break
+            }
+        }
+        for className in classes {
+            if let alignment = workSkin.alignment(for: className) {
+                return alignment
+            }
+        }
+        return nil
+    }
+
     private static func isBlockElement(_ node: Node) -> Bool {
         guard let element = node as? Element else { return false }
-        let tag = element.tagName().lowercased()
-        let blockTags = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre", "ul", "ol", "li", "hr", "br", "table", "details"]
-        return blockTags.contains(tag)
+        return blockTags.contains(element.tagName().lowercased())
     }
+}
 
-    /// Extract attributes from element
-    private static func extractAttributes(_ element: Element) throws -> [String: String] {
-        var attrs: [String: String] = [:]
-
-        if let dir = try? element.attr("dir"), !dir.isEmpty {
-            attrs["dir"] = dir
+private extension AO3TextAlignment {
+    var htmlAlignString: String {
+        switch self {
+        case .leading: return "left"
+        case .center: return "center"
+        case .trailing: return "right"
+        case .justified: return "justify"
         }
-
-        if let align = try? element.attr("align"), !align.isEmpty {
-            attrs["align"] = align
-        }
-
-        if let className = try? element.className(), !className.isEmpty {
-            attrs["class"] = className
-        }
-
-        return attrs
     }
 }

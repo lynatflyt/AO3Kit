@@ -1,106 +1,261 @@
 import Foundation
 
-/// Various utility methods for HTTP requests and URL handling
+/// Global rate-limit governor that honors AO3's HTTP 429 `Retry-After` responses.
+internal actor AO3RateLimiter {
+    static let shared = AO3RateLimiter()
+
+    private var retryUntil: Date?
+
+    /// Ensures we don't fire requests while AO3 has explicitly told us to back off.
+    func checkBeforeRequest() throws {
+        if let retryUntil {
+            let remaining = retryUntil.timeIntervalSinceNow
+            if remaining > 0 {
+                throw AO3Exception.rateLimited(retryAfter: remaining)
+            }
+            self.retryUntil = nil
+        }
+    }
+
+    /// Records a backoff window from a 429 response's `Retry-After` header.
+    func recordRateLimit(retryAfter: TimeInterval?) {
+        let duration = max(retryAfter ?? 60, 1)
+        let target = Date().addingTimeInterval(duration)
+        if let existing = retryUntil, existing > target {
+            return
+        }
+        retryUntil = target
+    }
+
+    func reset() {
+        retryUntil = nil
+    }
+}
+
+/// Thread-safe date parser/formatter for AO3 date strings (`yyyy-MM-dd` and `dd MMM yyyy`).
+internal final class AO3DateParser: @unchecked Sendable {
+    static let shared = AO3DateParser()
+
+    private let lock = NSLock()
+    private let isoDateFormatter: DateFormatter
+    private let blurbDateFormatter: DateFormatter
+
+    private init() {
+        let posix = Locale(identifier: "en_US_POSIX")
+        let utc = TimeZone(secondsFromGMT: 0)
+
+        let iso = DateFormatter()
+        iso.locale = posix
+        iso.timeZone = utc
+        iso.dateFormat = "yyyy-MM-dd"
+        self.isoDateFormatter = iso
+
+        let blurb = DateFormatter()
+        blurb.locale = posix
+        blurb.timeZone = utc
+        blurb.dateFormat = "dd MMM yyyy"
+        self.blurbDateFormatter = blurb
+    }
+
+    func parseISODate(_ string: String) -> Date? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return isoDateFormatter.date(from: trimmed)
+    }
+
+    func formatISODate(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return isoDateFormatter.string(from: date)
+    }
+
+    func parseBlurbDate(_ string: String) -> Date? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return blurbDateFormatter.date(from: trimmed)
+    }
+}
+
+/// HTTP response wrapper with redirect details.
+internal struct AO3HTTPResponse: Sendable {
+    let data: Data
+    let statusCode: Int
+    let headers: [String: String]
+    let wasRedirected: Bool
+    let redirectLocation: String?
+}
+
+/// Networking, URL encoding, and serialization utilities for AO3Kit.
 internal enum AO3Utils {
 
-    /// Shared URLSession with cookie storage
+    static let baseURL = "https://archiveofourown.org"
+
+    private static let userAgent = "Kudos/1.0 (iOS; AO3Kit)"
+
+    /// Shared URLSession with persistent cookie storage and gzip/brotli support.
     static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
         config.httpCookieStorage = HTTPCookieStorage.shared
+        config.httpAdditionalHeaders = [
+            "User-Agent": userAgent,
+            "Accept-Encoding": "gzip, deflate, br",
+            "Accept-Language": "en-US,en;q=0.9"
+        ]
         return URLSession(configuration: config)
     }()
 
-    /// Performs a synchronous HTTP GET request
-    /// - Parameter urlString: The URL to request
-    /// - Returns: Tuple containing the response data and HTTP status code
-    /// - Throws: AO3Exception if the request fails
+    /// Pre-computed character sets to avoid per-call allocations.
+    private static let pathComponentAllowed: CharacterSet = {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#[]@!$&'()*+,;=")
+        return allowed
+    }()
+
+    private static let formURLAllowed: CharacterSet = {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._*")
+        return allowed
+    }()
+
+    // MARK: - HTTP Requests
+
+    /// Performs an HTTP GET request.
+    static func get(
+        _ urlString: String,
+        headers: [String: String] = [:],
+        followRedirects: Bool = true
+    ) async throws -> AO3HTTPResponse {
+        try await sendRequest(
+            urlString: urlString,
+            method: "GET",
+            formData: nil,
+            headers: headers,
+            followRedirects: followRedirects
+        )
+    }
+
+    /// Backwards-compatible GET helper returning `(Data, statusCode)`.
     static func syncRequest(_ urlString: String) async throws -> (Data, Int) {
-        guard let url = URL(string: urlString) else {
-            throw AO3Exception.generic("Invalid URL: \(urlString)")
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                        forHTTPHeaderField: "User-Agent")
-
-        let (data, response) = try await session.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw AO3Exception.generic("Invalid response type")
-        }
-
-        return (data, httpResponse.statusCode)
+        let response = try await get(urlString)
+        return (response.data, response.statusCode)
     }
 
-    /// Performs a synchronous HTTP GET request and detects redirects
-    /// - Parameter urlString: The URL to request
-    /// - Returns: Tuple containing the response data, HTTP status code, and whether the request was redirected
-    /// - Throws: AO3Exception if the request fails
-    /// - Note: Useful for detecting auth redirects (302 to login page)
+    /// Performs a GET request while detecting redirects without leaking a URLSession.
     static func syncRequestWithRedirectInfo(_ urlString: String) async throws -> (Data, Int, Bool) {
-        guard let url = URL(string: urlString) else {
-            throw AO3Exception.generic("Invalid URL: \(urlString)")
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                        forHTTPHeaderField: "User-Agent")
-
-        // Use a custom delegate to detect redirects
-        let delegate = RedirectDetectionDelegate()
-        let delegateSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
-
-        let (data, response) = try await delegateSession.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw AO3Exception.generic("Invalid response type")
-        }
-
-        return (data, httpResponse.statusCode, delegate.wasRedirected)
+        let response = try await get(urlString, followRedirects: true)
+        return (response.data, response.statusCode, response.wasRedirected)
     }
 
-    /// Performs a synchronous HTTP POST request with form data
-    /// - Parameters:
-    ///   - urlString: The URL to request
-    ///   - formData: Dictionary of form fields to submit
-    /// - Returns: Tuple containing the response data and HTTP status code
-    /// - Throws: AO3Exception if the request fails
+    /// Performs an HTTP POST request with URL-encoded form data.
+    static func post(
+        _ urlString: String,
+        formData: [String: String],
+        headers: [String: String] = [:],
+        followRedirects: Bool = true
+    ) async throws -> AO3HTTPResponse {
+        try await sendRequest(
+            urlString: urlString,
+            method: "POST",
+            formData: formData,
+            headers: headers,
+            followRedirects: followRedirects
+        )
+    }
+
+    /// Backwards-compatible POST helper returning `(Data, statusCode)`.
     static func postRequest(_ urlString: String, formData: [String: String]) async throws -> (Data, Int) {
+        let response = try await post(urlString, formData: formData)
+        return (response.data, response.statusCode)
+    }
+
+    /// Core request pipeline with rate-limit enforcement, status normalization, and leak-free per-task redirect delegation.
+    private static func sendRequest(
+        urlString: String,
+        method: String,
+        formData: [String: String]?,
+        headers: [String: String],
+        followRedirects: Bool
+    ) async throws -> AO3HTTPResponse {
+        try await AO3RateLimiter.shared.checkBeforeRequest()
+
         guard let url = URL(string: urlString) else {
             throw AO3Exception.generic("Invalid URL: \(urlString)")
         }
 
         var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-                        forHTTPHeaderField: "User-Agent")
-        request.setValue("application/x-www-form-urlencoded",
-                        forHTTPHeaderField: "Content-Type")
+        request.httpMethod = method
 
-        // Encode form data as URL-encoded body
-        let bodyParts = formData.map { key, value in
-            let encodedKey = key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? key
-            let encodedValue = value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? value
-            return "\(encodedKey)=\(encodedValue)"
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
         }
-        request.httpBody = bodyParts.joined(separator: "&").data(using: .utf8)
 
-        let (data, response) = try await session.data(for: request)
+        if let formData {
+            if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+            }
+            let body = formData
+                .map { "\(formURLEncode($0.key))=\(formURLEncode($0.value))" }
+                .joined(separator: "&")
+            request.httpBody = body.data(using: .utf8)
+        }
+
+        // Per-task delegate avoids creating & leaking a new URLSession per request.
+        let delegate = TaskRedirectDelegate(followRedirects: followRedirects)
+        let (data, response) = try await session.data(for: request, delegate: delegate)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw AO3Exception.generic("Invalid response type")
         }
 
-        return (data, httpResponse.statusCode)
+        // Handle AO3-specific throttling and upstream outage statuses globally.
+        switch httpResponse.statusCode {
+        case 429:
+            let retryAfter = parseRetryAfter(from: httpResponse)
+            await AO3RateLimiter.shared.recordRateLimit(retryAfter: retryAfter)
+            throw AO3Exception.rateLimited(retryAfter: retryAfter)
+        case 445:
+            // AO3 returns HTTP 445 when Elasticsearch is unavailable.
+            throw AO3Exception.searchUnavailable
+        case 504:
+            throw AO3Exception.timeout
+        default:
+            break
+        }
+
+        var stringHeaders: [String: String] = [:]
+        for (key, value) in httpResponse.allHeaderFields {
+            if let k = key as? String, let v = value as? String {
+                stringHeaders[k] = v
+            }
+        }
+
+        let location = delegate.redirectLocation ?? httpResponse.value(forHTTPHeaderField: "Location")
+        return AO3HTTPResponse(
+            data: data,
+            statusCode: httpResponse.statusCode,
+            headers: stringHeaders,
+            wasRedirected: delegate.wasRedirected,
+            redirectLocation: location
+        )
     }
 
-    /// Encodes a string for use in AO3 URLs
-    /// - Parameter string: The string to encode
-    /// - Returns: URL-encoded string with AO3-specific formatting
+    private static func parseRetryAfter(from response: HTTPURLResponse) -> TimeInterval? {
+        guard let value = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces) else {
+            return nil
+        }
+        return TimeInterval(value)
+    }
+
+    // MARK: - URL Encoding
+
+    /// Encodes a string for use in AO3 query values.
+    /// AO3 represents literal slashes in tag/search values as `*s*`.
     static func ao3URLEncode(_ string: String) -> String {
         var encoded = string.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? string
         encoded = encoded.replacingOccurrences(of: "+", with: "%20")
@@ -109,7 +264,55 @@ internal enum AO3Utils {
         return encoded
     }
 
-    /// JSON encoder with pretty printing
+    /// Encodes one path component while preventing embedded slashes from changing path structure.
+    static func pathComponentEncode(_ string: String) -> String {
+        string.addingPercentEncoding(withAllowedCharacters: pathComponentAllowed) ?? string
+    }
+
+    /// Encodes a value for `application/x-www-form-urlencoded` request bodies.
+    static func formURLEncode(_ string: String) -> String {
+        string
+            .addingPercentEncoding(withAllowedCharacters: formURLAllowed)?
+            .replacingOccurrences(of: "%20", with: "+") ?? string
+    }
+
+    static func paginatedUserURL(username: String, path: String, page: Int) -> String {
+        var urlString = "\(baseURL)/users/\(pathComponentEncode(username))/\(path)"
+        if page > 1 {
+            urlString += "?page=\(page)"
+        }
+        return urlString
+    }
+
+    /// Generates AO3's canonical download filename matching `Download#file_name` in otwarchive
+    /// so requests to `/downloads/:id/<name>.html?updated_at=<ts>` hit nginx's cache.
+    static func downloadFileName(for title: String, workID: Int) -> String {
+        let ascii = title.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripCombiningMarks, reverse: false) ?? title
+        let cleaned = ascii
+            .replacingOccurrences(of: "[^A-Za-z0-9\\s]", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Truncate to 24 chars on word boundary, then replace spaces with underscores
+        var truncated = cleaned
+        if truncated.count > 24 {
+            let prefix = String(truncated.prefix(24))
+            if let lastSpace = prefix.lastIndex(of: " ") {
+                truncated = String(prefix[..<lastSpace])
+            } else {
+                truncated = prefix
+            }
+        }
+
+        let slug = truncated
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: "_")
+
+        return slug.count < 3 ? "Work_\(workID)" : slug
+    }
+
+    // MARK: - JSON Serialization
+
     static let jsonEncoder: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -117,7 +320,6 @@ internal enum AO3Utils {
         return encoder
     }()
 
-    /// JSON decoder
     static let jsonDecoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -125,12 +327,29 @@ internal enum AO3Utils {
     }()
 }
 
-/// Delegate that tracks whether a redirect occurred during a request
-private final class RedirectDetectionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    private let _wasRedirected = AtomicBool()
+// MARK: - Per-Task Redirect Delegate
+
+/// Lightweight per-task delegate that tracks and optionally blocks HTTP redirects without leaking a URLSession.
+private final class TaskRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let followRedirects: Bool
+    private let lock = NSLock()
+    private var _wasRedirected = false
+    private var _redirectLocation: String?
+
+    init(followRedirects: Bool) {
+        self.followRedirects = followRedirects
+    }
 
     var wasRedirected: Bool {
-        _wasRedirected.value
+        lock.lock()
+        defer { lock.unlock() }
+        return _wasRedirected
+    }
+
+    var redirectLocation: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _redirectLocation
     }
 
     func urlSession(
@@ -140,26 +359,11 @@ private final class RedirectDetectionDelegate: NSObject, URLSessionTaskDelegate,
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        _wasRedirected.set(true)
-        // Allow the redirect to proceed
-        completionHandler(request)
-    }
-}
-
-/// Thread-safe atomic boolean for Sendable conformance
-private final class AtomicBool: @unchecked Sendable {
-    private var _value = false
-    private let lock = NSLock()
-
-    var value: Bool {
         lock.lock()
-        defer { lock.unlock() }
-        return _value
-    }
+        _wasRedirected = true
+        _redirectLocation = response.value(forHTTPHeaderField: "Location") ?? request.url?.absoluteString
+        lock.unlock()
 
-    func set(_ newValue: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        _value = newValue
+        completionHandler(followRedirects ? request : nil)
     }
 }

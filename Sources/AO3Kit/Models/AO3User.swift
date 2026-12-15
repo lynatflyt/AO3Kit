@@ -1,54 +1,34 @@
 import Foundation
 import SwiftSoup
 
-/// Object representing an AO3 user. Exposes information such as the profile picture, works and fandoms.
+/// Object representing an AO3 user. Exposes profile icon, works, fandoms, and sidebar counts.
 public class AO3User: AO3Data, @unchecked Sendable {
+    private static let sidebarCountRegex = try! NSRegularExpression(pattern: #"\((\d+)\)"#)
+    private static let defaultIconPath = "/images/skins/iconsets/default/icon_user.png"
+
     public let username: String
     public let pseud: String
 
     // MARK: - Dashboard Data (loaded on init)
 
-    /// User's profile image URL
     public private(set) var imageURL: URL?
-
-    /// Fandoms the user has written for
     public private(set) var fandoms: [String] = []
-
-    /// Recent works shown on the user's dashboard (up to 5)
     public private(set) var recentWorks: [AO3Work] = []
 
     // MARK: - Counts (from sidebar)
 
-    /// Number of works by this user
     public private(set) var worksCount: Int?
-
-    /// Number of series by this user
     public private(set) var seriesCount: Int?
-
-    /// Number of bookmarks by this user
     public private(set) var bookmarksCount: Int?
-
-    /// Number of collections this user maintains
     public private(set) var collectionsCount: Int?
-
-    /// Number of gifts received by this user
     public private(set) var giftsCount: Int?
 
     // MARK: - Profile Data (loaded on demand via loadProfile())
 
-    /// Date the user joined AO3
     public private(set) var joinDate: Date?
-
-    /// User's numeric ID on AO3
     public private(set) var userID: Int?
-
-    /// User's bio/about text (HTML content)
     public private(set) var bio: String?
-
-    /// List of pseuds this user has
     public private(set) var pseuds: [String]?
-
-    /// Whether profile details have been loaded
     public private(set) var profileLoaded: Bool = false
 
     internal init(username: String, pseud: String) async throws {
@@ -58,13 +38,11 @@ public class AO3User: AO3Data, @unchecked Sendable {
         try await loadUserData()
     }
 
-    /// Lightweight initializer that doesn't fetch user data
-    /// Used for creating author references from search results without network requests
+    /// Lightweight initializer that stores username/pseud without making a network request.
     internal init(username: String, pseud: String, lightweight: Bool) {
         self.username = username
         self.pseud = pseud
         super.init()
-        // Don't fetch user data - just store the username/pseud
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -117,157 +95,119 @@ public class AO3User: AO3Data, @unchecked Sendable {
     private func loadUserData() async throws {
         let document = try await getDocument()
 
-        // Parse image URL from the user's profile icon
-        // The actual profile picture is in p.icon > a > img on the dashboard
-        // We need to skip the default placeholder icon
-        let defaultIconPath = "/images/skins/iconsets/default/icon_user.png"
-
-        // Try to find the image directly within the #main container
         if let img = try document.select("#main img.icon").first() {
             let src = try img.attr("src")
-
-            if !src.isEmpty && !src.contains(defaultIconPath) {
+            if !src.isEmpty && !src.contains(Self.defaultIconPath) {
                 if src.hasPrefix("/") {
-                    imageURL = URL(string: "https://archiveofourown.org\(src)")
+                    imageURL = URL(string: "\(AO3Utils.baseURL)\(src)")
                 } else if src.hasPrefix("http") {
                     imageURL = URL(string: src)
                 }
             }
         }
 
-        // Parse fandoms
         var tempFandoms: [String] = []
-        if let userFandomsDiv = try document.getElementById("user-fandoms"),
-           let ol = try userFandomsDiv.select("ol.index.group").first() {
-            let items = try ol.select("li")
-            for item in items {
-                if let link = try item.select("a").first() {
-                    let fandomName = try link.text()
-                    tempFandoms.append(fandomName)
-                }
+        if let userFandomsDiv = try document.getElementById("user-fandoms") {
+            for link in try userFandomsDiv.select("ol.index.group li a") {
+                tempFandoms.append(try link.text())
             }
         }
         fandoms = tempFandoms
 
-        // Parse recent works as full AO3Work objects from blurbs
         var tempRecentWorks: [AO3Work] = []
         if let userWorksDiv = try document.getElementById("user-works") {
-            let blurbs = try userWorksDiv.select("li.work.blurb.group")
-
-            for blurb in blurbs {
+            for blurb in try userWorksDiv.select("li.work.blurb.group") {
                 let elementId = blurb.id()
                 guard elementId.hasPrefix("work_"),
                       let workID = Int(elementId.dropFirst(5)) else {
                     continue
                 }
-
-                do {
-                    let work = try AO3Work(id: workID, blurb: blurb)
+                if let work = try? AO3Work(id: workID, blurb: blurb) {
                     tempRecentWorks.append(work)
-                } catch {
-                    // Skip works that fail to parse
-                    continue
                 }
             }
         }
         recentWorks = tempRecentWorks
 
-        // Parse counts from sidebar
         parseSidebarCounts(from: document)
     }
 
-    /// Loads additional profile details (join date, bio, user ID, pseuds)
-    /// Call this when you need the full profile information
+    /// Loads additional profile details (join date, bio, user ID, pseuds).
     public func loadProfile() async throws {
         guard !profileLoaded else { return }
 
-        let profileURL = "https://archiveofourown.org/users/\(username)/profile"
-        let (data, statusCode) = try await AO3Utils.syncRequest(profileURL)
+        let profileURL = AO3Utils.paginatedUserURL(username: username, path: "profile", page: 1)
+        let response = try await AO3Utils.get(profileURL)
 
-        guard statusCode == 200 else {
-            throw AO3Exception.invalidStatusCode(statusCode, nil)
+        guard response.statusCode == 200 else {
+            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
         }
 
-        guard let body = String(data: data, encoding: .utf8) else {
+        guard let body = String(data: response.data, encoding: .utf8) else {
             throw AO3Exception.noBodyReturned
         }
 
         let document = try SwiftSoup.parse(body)
-
-        // Passively validate session from the parsed page
         await AO3.validateSession(from: document)
 
-        // Parse profile meta (join date, user ID)
         if let metaDL = try document.select("dl.meta").first() {
-            let dts = try metaDL.select("dt")
-            let dds = try metaDL.select("dd")
+            let dts = try metaDL.select("dt").array()
+            let dds = try metaDL.select("dd").array()
 
-            for (index, dt) in dts.array().enumerated() {
+            for (index, dt) in dts.enumerated() where index < dds.count {
                 let dtText = try dt.text()
-                guard index < dds.size() else { continue }
-                let dd = dds.array()[index]
+                let dd = dds[index]
                 let ddText = try dd.text()
 
                 if dtText.contains("joined on") {
-                    // Parse date in format "2025-08-24"
-                    let formatter = DateFormatter()
-                    formatter.dateFormat = "yyyy-MM-dd"
-                    formatter.locale = Locale(identifier: "en_US_POSIX")
-                    joinDate = formatter.date(from: ddText)
+                    joinDate = AO3DateParser.shared.parseISODate(ddText)
                 } else if dtText.contains("user ID") {
-                    userID = Int(ddText)
+                    userID = Int(ddText.trimmingCharacters(in: .whitespaces))
                 } else if dtText.contains("pseuds") {
-                    // Parse pseuds list
-                    let pseudLinks = try dd.select("a")
-                    pseuds = try pseudLinks.array().map { try $0.text() }
+                    pseuds = try dd.select("a").map { try $0.text() }
                 }
             }
         }
 
-        // Parse bio
         if let bioBlock = try document.select("div.bio blockquote.userstuff").first() {
             bio = try bioBlock.html()
         }
 
-        // Also update counts from profile page sidebar (in case they changed)
         parseSidebarCounts(from: document)
-
         profileLoaded = true
     }
 
-    /// Parse work/series/bookmark counts from the sidebar navigation
     private func parseSidebarCounts(from document: Document) {
         do {
-            // Look for navigation links with counts like "Works (12)"
-            let navLinks = try document.select("#dashboard ul.navigation a")
-
-            for link in navLinks {
+            for link in try document.select("#dashboard ul.navigation a") {
                 let text = try link.text()
+                let range = NSRange(text.startIndex..., in: text)
+                guard let match = Self.sidebarCountRegex.firstMatch(in: text, range: range),
+                      let countRange = Range(match.range(at: 1), in: text),
+                      let count = Int(text[countRange]) else {
+                    continue
+                }
 
-                // Extract count from text like "Works (12)"
-                if let match = text.range(of: #"\((\d+)\)"#, options: .regularExpression) {
-                    let countStr = text[match].dropFirst().dropLast() // Remove parentheses
-                    guard let count = Int(countStr) else { continue }
-
-                    if text.hasPrefix("Works") {
-                        worksCount = count
-                    } else if text.hasPrefix("Series") {
-                        seriesCount = count
-                    } else if text.hasPrefix("Bookmarks") {
-                        bookmarksCount = count
-                    } else if text.hasPrefix("Collections") {
-                        collectionsCount = count
-                    } else if text.hasPrefix("Gifts") {
-                        giftsCount = count
-                    }
+                if text.hasPrefix("Works") {
+                    worksCount = count
+                } else if text.hasPrefix("Series") {
+                    seriesCount = count
+                } else if text.hasPrefix("Bookmarks") {
+                    bookmarksCount = count
+                } else if text.hasPrefix("Collections") {
+                    collectionsCount = count
+                } else if text.hasPrefix("Gifts") {
+                    giftsCount = count
                 }
             }
         } catch {
-            // Silently fail - counts are optional
+            // Sidebar counts are optional
         }
     }
 
     internal override func buildURL() -> String {
-        return "https://archiveofourown.org/users/\(username)/pseuds/\(pseud)"
+        let encodedUsername = AO3Utils.pathComponentEncode(username)
+        let encodedPseud = AO3Utils.pathComponentEncode(pseud)
+        return "\(AO3Utils.baseURL)/users/\(encodedUsername)/pseuds/\(encodedPseud)"
     }
 }

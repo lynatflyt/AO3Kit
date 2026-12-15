@@ -1,6 +1,6 @@
 import Foundation
 
-/// Object exposing information about a chapter. Contains the title, the content itself and author notes.
+/// Object exposing information about a chapter: title, plain/HTML content, and author notes.
 public class AO3Chapter: AO3Data, @unchecked Sendable {
     public let workID: Int
     public let id: Int
@@ -11,8 +11,7 @@ public class AO3Chapter: AO3Data, @unchecked Sendable {
     public internal(set) var notes: [String] = []
     public internal(set) var summary: String = ""
 
-    /// Work metadata parsed from the chapter page header (for cache refresh)
-    /// This is populated when fetching a chapter and can be used to refresh the work cache
+    /// Work metadata parsed from the chapter page header (for cache refresh without extra requests).
     public internal(set) var parsedWork: AO3Work?
 
     internal init(workID: Int, chapterID: Int) async throws {
@@ -22,8 +21,7 @@ public class AO3Chapter: AO3Data, @unchecked Sendable {
         try await loadChapterData()
     }
 
-    /// Public initializer for creating a chapter from pre-parsed work page data
-    /// This is useful for caching first chapter content parsed from the work page
+    /// Public initializer for creating a chapter from pre-parsed work or full-work page data.
     public init(
         workID: Int,
         chapterID: Int,
@@ -77,30 +75,26 @@ public class AO3Chapter: AO3Data, @unchecked Sendable {
     private func loadChapterData() async throws {
         let document = try await getDocument()
 
-        // Parse chapter content
         let parser = AO3ChapterParser()
         try parser.parse(document: document, into: self)
 
-        // Also parse work metadata from the same page (header is always present)
-        // This allows us to refresh the work cache without extra requests
-        do {
-            let work = try await AO3Work(id: workID, document: document)
-            self.parsedWork = work
-        } catch {
-            // If work parsing fails, we still have the chapter - just skip work refresh
-            self.parsedWork = nil
-        }
+        // Refresh work metadata from the chapter page header without re-parsing `[role=article]`
+        // (prevents double DOM scan and stops Chapter N's body from overwriting `firstChapterHTML`)
+        self.parsedWork = try? await AO3Work(
+            id: workID,
+            document: document,
+            includeFirstChapter: false
+        )
     }
 
     internal override func buildURL() -> String {
-        return "https://archiveofourown.org/works/\(workID)/chapters/\(id)"
+        // Always include `view_adult=true` to bypass adult interstitial redirects
+        "\(AO3Utils.baseURL)/works/\(workID)/chapters/\(id)?view_adult=true"
     }
 
-    /// Converts the chapter's HTML content to an AttributedString with formatting preserved
-    /// - Returns: AttributedString with bold, italic, and custom color formatting from AO3
-    /// - Note: Custom color classes from AO3 (like span.FakeIDCallie) are preserved as foregroundColor attributes
+    /// Converts the chapter's HTML content to a Foundation `AttributedString` with inline formatting preserved.
     @available(macOS 12.0, iOS 15.0, watchOS 8.0, tvOS 15.0, *)
     public func getAttributedContent() throws -> AttributedString {
-        return try AO3ChapterAttributedStringConverter.convert(contentHTML)
+        try AO3ChapterAttributedStringConverter.convert(contentHTML)
     }
 }

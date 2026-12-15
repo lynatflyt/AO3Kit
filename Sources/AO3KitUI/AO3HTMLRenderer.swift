@@ -1,140 +1,167 @@
+#if canImport(UIKit)
 import SwiftUI
 import UIKit
 import AO3Kit
 
-/// Main API for rendering AO3 HTML content as SwiftUI views
+/// Pure-UIKit HTML-to-`NSAttributedString` renderer for notes, summaries, bios, and short AO3 HTML fragments.
 public struct AO3HTMLRenderer {
-
-    /// Parse HTML and return an NSAttributedString
-    /// - Parameters:
-    ///   - html: The HTML string to parse
-    ///   - workSkinCSS: Optional CSS from work skin
-    ///   - fontSize: Base font size
-    ///   - fontDesign: Font design
-    ///   - textColor: Text color
-    ///   - textAlignment: Alignment for paragraphs
-    /// - Returns: NSAttributedString ready for UITextView
-    public static func parseToAttributed(
-        _ html: String,
+    /// Parses an AO3 HTML fragment and builds a styled `NSAttributedString`.
+    public static func attributedString(
+        from html: String,
         workSkinCSS: String? = nil,
-        fontSize: CGFloat = 17,
+        fontSize: CGFloat = 16,
         fontDesign: AO3FontDesign = .default,
+        fontFamilyName: String? = nil,
+        lineHeightMultiple: CGFloat = 1.35,
         textColor: UIColor = .label,
-        textAlignment: AO3TextAlignment = .leading
+        alignment: AO3TextAlignment = .leading
     ) throws -> NSAttributedString {
         let workSkin = CSSParser.parse(workSkinCSS)
         let nodes = try HTMLParser.parse(html, workSkin: workSkin)
-        
-        // Convert AO3TextAlignment to NSTextAlignment
-        let nsAlignment: NSTextAlignment
-        switch textAlignment {
-        case .leading: nsAlignment = .left
-        case .center: nsAlignment = .center
-        case .trailing: nsAlignment = .right
-        case .justified: nsAlignment = .justified
-        }
-
         return AttributedStringBuilder.build(
             from: nodes,
-            baseStyle: TextStyle(), // Start with clean style
             fontSize: fontSize,
             fontDesign: fontDesign.uiFontDescriptorDesign,
+            fontFamilyName: fontFamilyName,
+            lineHeightMultiple: lineHeightMultiple,
             textColor: textColor,
-            alignment: nsAlignment
+            alignment: alignment.nsTextAlignment
         )
     }
+}
 
-    /// Parse HTML and return an array of SwiftUI views
-    /// - Parameters:
-    ///   - html: The HTML string to parse
-    ///   - workSkinCSS: Optional CSS from work skin for custom colors
-    ///   - textSelectionEnabled: Enable text selection on rendered text
-    ///   - textAlignment: Text alignment for paragraphs
-    /// - Returns: Array of AnyView that can be embedded in VStack/ScrollView
-    /// - Throws: Parsing errors from SwiftSoup
-    ///
-    /// Example usage:
-    /// ```swift
-    /// let chapter = try await AO3.getChapter(workID: 123, chapterID: 456)
-    /// let work = try await AO3.getWork(id: 123)
-    /// let views = try AO3HTMLRenderer.parse(chapter.contentHTML, workSkinCSS: work.workSkinCSS)
-    ///
-    /// ScrollView {
-    ///     VStack(alignment: .leading, spacing: 0) {
-    ///         ForEach(Array(views.enumerated()), id: \.offset) { _, view in
-    ///             AnyView(view)
-    ///         }
-    ///     }
-    ///     .padding()
-    /// }
-    /// ```
-    public static func parse(
+/// Pure-UIKit self-sizing `UITextView` for displaying rendered AO3 HTML fragments (notes, summaries, bios).
+public final class AO3HTMLTextView: UITextView {
+    private var lastWidth: CGFloat = 0
+
+    public override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        isEditable = false
+        isSelectable = true
+        isScrollEnabled = false
+        backgroundColor = .clear
+        textContainerInset = .zero
+        textContainer.lineFragmentPadding = 0
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+
+    public func setHTML(
         _ html: String,
         workSkinCSS: String? = nil,
-        textSelectionEnabled: Bool = false,
-        textAlignment: AO3TextAlignment = .leading,
-        fontSize: CGFloat = 17,
-        fontDesign: UIFontDescriptor.SystemDesign = .default,
+        fontSize: CGFloat = 16,
+        fontDesign: AO3FontDesign = .default,
+        fontFamilyName: String? = nil,
+        lineHeightMultiple: CGFloat = 1.35,
         textColor: UIColor = .label,
-        backgroundColor: UIColor = .systemBackground
-    ) throws -> [AnyView] {
-        // Step 1: Parse CSS to get color mappings
-        let workSkin = CSSParser.parse(workSkinCSS)
-
-        // Step 2: Parse HTML into intermediate representation
-        let nodes = try HTMLParser.parse(html, workSkin: workSkin)
-
-        // Step 3: Convert nodes to SwiftUI views
-        let context = RenderContext(
-            workSkin: workSkin,
-            fontSize: fontSize,
-            fontDesign: fontDesign,
-            textColor: textColor,
-            backgroundColor: backgroundColor
-        )
-        let views = HTMLViewBuilder.buildViews(
-            from: nodes,
-            context: context,
-            textSelectionEnabled: textSelectionEnabled,
-            textAlignment: textAlignment
-        )
-
-        return views
-    }
-}
-
-// MARK: - Convenience Extension
-
-extension AO3Chapter {
-    /// Render this chapter's HTML content as SwiftUI views
-    /// - Parameters:
-    ///   - workSkinCSS: Optional CSS from the work for custom colors
-    ///   - textSelectionEnabled: Enable text selection on rendered text
-    ///   - textAlignment: Text alignment for paragraphs
-    ///   - fontSize: Font size for text rendering
-    ///   - fontDesign: Font design for text rendering
-    ///   - textColor: Text color for rendering
-    ///   - backgroundColor: Background color for rendering
-    /// - Returns: Array of views ready to display
-    /// - Throws: Parsing errors
-    public func renderAsViews(
-        workSkinCSS: String? = nil,
-        textSelectionEnabled: Bool = false,
-        textAlignment: AO3TextAlignment = .leading,
-        fontSize: CGFloat = 17,
-        fontDesign: UIFontDescriptor.SystemDesign = .default,
-        textColor: UIColor = .label,
-        backgroundColor: UIColor = .systemBackground
-    ) throws -> [AnyView] {
-        return try AO3HTMLRenderer.parse(
-            self.contentHTML,
+        alignment: AO3TextAlignment = .leading
+    ) {
+        if let rendered = try? AO3HTMLRenderer.attributedString(
+            from: html,
             workSkinCSS: workSkinCSS,
-            textSelectionEnabled: textSelectionEnabled,
-            textAlignment: textAlignment,
             fontSize: fontSize,
             fontDesign: fontDesign,
+            fontFamilyName: fontFamilyName,
+            lineHeightMultiple: lineHeightMultiple,
             textColor: textColor,
-            backgroundColor: backgroundColor
-        )
+            alignment: alignment
+        ) {
+            attributedText = rendered
+        } else {
+            text = html.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            self.textColor = textColor
+            self.font = UIFont.systemFont(ofSize: fontSize)
+        }
+        invalidateIntrinsicContentSize()
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        if abs(bounds.width - lastWidth) > 0.5 {
+            lastWidth = bounds.width
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    public override var intrinsicContentSize: CGSize {
+        let width = bounds.width > 0 ? bounds.width : (window?.windowScene?.screen.bounds.width ?? 390)
+        let size = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: UIView.noIntrinsicMetric, height: ceil(size.height))
     }
 }
+
+/// Thin SwiftUI wrapper around `AO3HTMLTextView` for rendering AO3 HTML fragments in SwiftUI sheets/cards.
+public struct AO3AttributedHTMLView: UIViewRepresentable {
+    public let html: String
+    public let workSkinCSS: String?
+    public let fontSize: CGFloat
+    public let fontDesign: AO3FontDesign
+    public let fontFamilyName: String?
+    public let lineHeightMultiple: CGFloat
+    public let textColor: UIColor
+    public let alignment: AO3TextAlignment
+
+    public init(
+        html: String,
+        workSkinCSS: String? = nil,
+        fontSize: CGFloat = 16,
+        fontDesign: AO3FontDesign = .default,
+        fontFamilyName: String? = nil,
+        lineHeightMultiple: CGFloat = 1.35,
+        textColor: UIColor = .label,
+        alignment: AO3TextAlignment = .leading
+    ) {
+        self.html = html
+        self.workSkinCSS = workSkinCSS
+        self.fontSize = fontSize
+        self.fontDesign = fontDesign
+        self.fontFamilyName = fontFamilyName
+        self.lineHeightMultiple = lineHeightMultiple
+        self.textColor = textColor
+        self.alignment = alignment
+    }
+
+    public func makeUIView(context: Context) -> AO3HTMLTextView {
+        let textView = AO3HTMLTextView()
+        textView.setHTML(
+            html,
+            workSkinCSS: workSkinCSS,
+            fontSize: fontSize,
+            fontDesign: fontDesign,
+            fontFamilyName: fontFamilyName,
+            lineHeightMultiple: lineHeightMultiple,
+            textColor: textColor,
+            alignment: alignment
+        )
+        return textView
+    }
+
+    public func updateUIView(_ uiView: AO3HTMLTextView, context: Context) {
+        uiView.setHTML(
+            html,
+            workSkinCSS: workSkinCSS,
+            fontSize: fontSize,
+            fontDesign: fontDesign,
+            fontFamilyName: fontFamilyName,
+            lineHeightMultiple: lineHeightMultiple,
+            textColor: textColor,
+            alignment: alignment
+        )
+    }
+
+    public func sizeThatFits(_ proposal: ProposedViewSize, uiView: AO3HTMLTextView, context: Context) -> CGSize? {
+        let width = proposal.width ?? uiView.bounds.width
+        guard width > 0 else { return nil }
+        let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(fitting.height))
+    }
+}
+#endif

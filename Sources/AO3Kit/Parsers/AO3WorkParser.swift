@@ -1,316 +1,299 @@
 import Foundation
 import SwiftSoup
 
-/// Parses AO3 work HTML into structured data
+/// Parses AO3 work HTML and chapter navigation HTML into structured models.
 internal struct AO3WorkParser {
-    // Static date formatter to avoid expensive re-initialization
-    private static let dateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
-    }()
+    private static let pseudRegex = try! NSRegularExpression(pattern: #"\((.*?)\)"#)
+    private static let chapterPrefixRegex = try! NSRegularExpression(pattern: #"^\d+\.\s+"#)
+    private static let chapterIDFromHrefRegex = try! NSRegularExpression(pattern: #"/chapters/(\d+)"#)
 
-    // Static regex to avoid expensive re-compilation
-    private static let pseudRegex = try! NSRegularExpression(pattern: "\\((.*?)\\)", options: [])
+    /// Parses a work page document into `work`.
+    /// - Parameters:
+    ///   - document: Parsed AO3 HTML document.
+    ///   - work: Destination `AO3Work` instance.
+    ///   - includeFirstChapter: Set to `false` when parsing work metadata from a non-first chapter page
+    ///     so we avoid scanning `[role=article]` twice or overwriting `firstChapterHTML` with Chapter N.
+    func parse(document: Document, into work: AO3Work, includeFirstChapter: Bool = true) async throws {
+        // Scope container queries once instead of rescanning the full document 20+ times
+        let metaDL = try document.select("dl.work.meta.group").first()
+        let statsDL = try (metaDL ?? document).select("dl.stats").first()
+        let workskin = try document.getElementById("workskin") ?? document
 
-    func parse(document: Document, into work: AO3Work) async throws {
-        // Parse basic metadata
-        work.title = try parseTitle(from: document)
-        work.authors = try parseAuthors(from: document)
+        work.title = try parseTitle(from: workskin)
+        work.authors = try parseAuthors(from: workskin)
 
-        // Parse tags and warnings
-        work.archiveWarning = AO3Warning.byValue(try getArchiveTag("warning", document: document))
-        work.rating = AO3Rating.byValue(try getArchiveTag("rating", document: document))
-        work.category = (try? AO3Category.byValue(getArchiveTag("category", document: document))) ?? .none
+        if let metaDL {
+            work.archiveWarning = AO3Warning.byValue(try firstTag("warning", in: metaDL))
+            work.rating = AO3Rating.byValue(try firstTag("rating", in: metaDL))
+            work.category = (try? AO3Category.byValue(firstTag("category", in: metaDL))) ?? .none
+            work.fandom = try firstTag("fandom", in: metaDL)
+            work.relationships = (try? tagList("relationship", in: metaDL)) ?? []
+            work.characters = (try? tagList("character", in: metaDL)) ?? []
+            work.additionalTags = (try? tagList("freeform", in: metaDL)) ?? []
+            work.language = try metaDL.select("dd.language").first()?.text() ?? ""
+        } else {
+            work.language = try document.select("dd.language").first()?.text() ?? ""
+        }
 
-        // Parse fandom and tags
-        work.fandom = try getWorkTag("fandom", document: document)
-        work.relationships = (try? getTagList("relationship", document: document)) ?? []
-        work.characters = (try? getTagList("character", document: document)) ?? []
-        work.additionalTags = (try? getTagList("freeform", document: document)) ?? []
+        if let statsDL {
+            work.stats = try parseStats(from: statsDL)
+            let (published, updated) = try parseDates(from: statsDL)
+            work.published = published
+            work.updated = updated
+        } else {
+            work.stats = ["bookmarks": "0"]
+        }
 
-        // Parse metadata
-        work.language = try parseLanguage(from: document)
-        work.stats = try parseStats(from: document)
-
-        // Parse dates
-        let (published, updated) = try parseDates(from: document)
-        work.published = published
-        work.updated = updated
-
-        // Parse chapters
-        work.chapters = try parseChapters(from: document, workID: work.id)
-
-        // Parse work skin CSS if present
+        work.chapters = try parseChapters(from: document, workID: work.id, fallbackTitle: work.title)
         work.workSkinCSS = try parseWorkSkinCSS(from: document)
 
-        // Parse notes and summary before content since parseFirstChapterContent
-        // mutates the article element to strip preamble
-        work.firstChapterNotes = try parseFirstChapterNotes(from: document)
-        work.firstChapterSummary = try parseFirstChapterSummary(from: document)
-        let (content, html) = try parseFirstChapterContent(from: document)
-        work.firstChapterContent = content
-        work.firstChapterHTML = html
+        if includeFirstChapter {
+            work.firstChapterNotes = try parseNotes(from: workskin)
+            work.firstChapterSummary = try parseSummary(from: workskin)
+            let (content, html) = try parseFirstChapterContent(from: workskin)
+            work.firstChapterContent = content
+            work.firstChapterHTML = html
+        }
     }
 
-    // MARK: - Parsing Methods
+    /// Parses the lightweight `GET /works/:id/navigate` chapter index page (`ol.chapter.index.group`).
+    /// This endpoint never loads chapter body text from AO3's database.
+    func parseNavigateChapters(from document: Document, workID: Int) throws -> [AO3ChapterInfo] {
+        guard let list = try document.select("ol.chapter.index.group").first() else {
+            return []
+        }
 
-    /// Parses kudos-related info from the work page.
-    /// Returns the authenticity token if the kudos form exists (user can leave kudos),
-    /// or nil if the form is missing (user has likely already left kudos).
+        let items = try list.select("li")
+        var chapters: [AO3ChapterInfo] = []
+        chapters.reserveCapacity(items.size())
+
+        for (index, item) in items.enumerated() {
+            guard let link = try item.select("a").first() else { continue }
+            let href = try link.attr("href")
+            let rawTitle = try link.text().trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = stripChapterNumberPrefix(from: rawTitle)
+            let chapterID = extractChapterID(fromHref: href) ?? workID
+
+            chapters.append(AO3ChapterInfo(
+                id: chapterID,
+                number: index + 1,
+                title: title
+            ))
+        }
+
+        return chapters
+    }
+
+    // MARK: - Kudos Token
+
+    /// Returns the authenticity token if the kudos form exists, or nil if kudos were already left.
     static func parseKudosToken(from document: Document) -> String? {
-        do {
-            if let kudosForm = try document.select("form#new_kudo").first() {
-                return try kudosForm.select("input[name=authenticity_token]").attr("value")
-            }
-        } catch {
+        guard let kudosForm = try? document.select("form#new_kudo").first(),
+              let token = try? kudosForm.select("input[name=authenticity_token]").attr("value"),
+              !token.isEmpty else {
             return nil
         }
-        return nil
+        return token
     }
 
-    private func parseTitle(from document: Document) throws -> String {
-        return try document.select("h2.title.heading").first()?.text() ?? ""
+    // MARK: - Private Parsing Helpers
+
+    private func parseTitle(from scope: Element) throws -> String {
+        try scope.select("h2.title.heading").first()?.text() ?? ""
     }
 
-    private func parseAuthors(from document: Document) throws -> [AO3User] {
-        var tempAuthors: [AO3User] = []
+    private func parseAuthors(from scope: Element) throws -> [AO3User] {
+        guard let byline = try scope.select("h3.byline.heading").first() else {
+            return []
+        }
 
-        if let byline = try document.select("h3.byline.heading").first() {
-            let authorLinks = try byline.select("a")
-            for link in authorLinks {
-                let authorText = try link.text()
-                let range = NSRange(authorText.startIndex..., in: authorText)
+        let authorLinks = try byline.select("a")
+        var authors: [AO3User] = []
+        authors.reserveCapacity(authorLinks.size())
 
-                if let match = Self.pseudRegex.firstMatch(in: authorText, range: range) {
-                    if let usernameRange = Range(match.range(at: 1), in: authorText) {
-                        let username = String(authorText[usernameRange])
-                        let pseud = authorText.components(separatedBy: " ")[0].trimmingCharacters(in: .whitespaces)
-                        // Use lightweight initializer - no network request for author profile
-                        tempAuthors.append(AO3User(username: username, pseud: pseud, lightweight: true))
-                    }
-                } else {
-                    // Use lightweight initializer - no network request for author profile
-                    tempAuthors.append(AO3User(username: authorText, pseud: authorText, lightweight: true))
-                }
+        for link in authorLinks {
+            let authorText = try link.text()
+            let range = NSRange(authorText.startIndex..., in: authorText)
+            if let match = Self.pseudRegex.firstMatch(in: authorText, range: range),
+               let usernameRange = Range(match.range(at: 1), in: authorText),
+               let parenStart = authorText.firstIndex(of: "(") {
+                let username = String(authorText[usernameRange])
+                let pseud = String(authorText[..<parenStart]).trimmingCharacters(in: .whitespaces)
+                authors.append(AO3User(username: username, pseud: pseud, lightweight: true))
+            } else {
+                authors.append(AO3User(username: authorText, pseud: authorText, lightweight: true))
             }
         }
-        return tempAuthors
+
+        return authors
     }
 
-    private func parseLanguage(from document: Document) throws -> String {
-        return try document.select("dd.language").first()?.text() ?? ""
-    }
-
-    private func parseStats(from document: Document) throws -> [String: String] {
+    private func parseStats(from statsDL: Element) throws -> [String: String] {
         var tempStats: [String: String] = [:]
+        var hasBookmarks = false
 
-        if let statsElement = try document.select("dl.stats").first() {
-            let ddElements = try statsElement.select("dd")
-            for dd in ddElements {
-                let className = try dd.className()
-                if className != "bookmarks" && className != "status" && className != "published" {
-                    tempStats[className] = try dd.html()
+        for dd in try statsDL.select("dd") {
+            let className = try dd.className()
+            switch className {
+            case "status", "published":
+                continue
+            case "bookmarks":
+                if let link = try dd.select("a").first() {
+                    tempStats["bookmarks"] = try link.text()
+                    hasBookmarks = true
+                }
+            default:
+                if !className.isEmpty {
+                    tempStats[className] = try dd.text()
                 }
             }
         }
 
-        // Parse bookmarks separately
-        if let bookmarksElement = try document.select("dd.bookmarks").first(),
-           let bookmarksLink = try bookmarksElement.select("a").first() {
-            tempStats["bookmarks"] = try bookmarksLink.html()
-        } else {
+        if !hasBookmarks {
             tempStats["bookmarks"] = "0"
         }
 
         return tempStats
     }
 
-    private func parseDates(from document: Document) throws -> (published: Date, updated: Date) {
+    private func parseDates(from statsDL: Element) throws -> (published: Date, updated: Date) {
         var published = Date()
-        var updated = Date()
+        var updated: Date?
 
-        if let publishedElement = try document.select("dl.stats").first()?.select(".published").dropFirst().first {
-            let publishedText = try publishedElement.html()
-            published = Self.dateFormatter.date(from: publishedText) ?? Date()
+        if let publishedDD = try statsDL.select("dd.published").first() {
+            let publishedText = try publishedDD.text()
+            published = AO3DateParser.shared.parseISODate(publishedText) ?? Date()
         }
 
-        if let statusElement = try document.select("dl.stats").first()?.select(".status").dropFirst().first {
-            let statusText = try statusElement.html()
-            updated = Self.dateFormatter.date(from: statusText) ?? published
-        } else {
-            updated = published
+        if let statusDD = try statsDL.select("dd.status").first() {
+            let statusText = try statusDD.text()
+            updated = AO3DateParser.shared.parseISODate(statusText)
         }
 
-        return (published, updated)
+        return (published, updated ?? published)
     }
 
-    private func parseChapters(from document: Document, workID: Int) throws -> [AO3ChapterInfo] {
-        var tempChapters: [AO3ChapterInfo] = []
-
-        if let chapterSelect = try? document.select("#selected_id").first() {
+    private func parseChapters(from document: Document, workID: Int, fallbackTitle: String) throws -> [AO3ChapterInfo] {
+        if let chapterSelect = try document.getElementById("selected_id") {
             let options = try chapterSelect.select("option")
+            var tempChapters: [AO3ChapterInfo] = []
+            tempChapters.reserveCapacity(options.size())
+
             for (index, option) in options.enumerated() {
                 if let chapterID = Int(try option.attr("value")) {
-                    var chapterTitle = try option.text()
-                    // Chapter number is 1-indexed (first option is chapter 1)
-                    let chapterNumber = index + 1
-
-                    // Remove the "1. " "2. " etc. prefix from chapter titles
-                    // since we already track the chapter number separately
-                    if let range = chapterTitle.range(of: #"^\d+\.\s+"#, options: .regularExpression) {
-                        chapterTitle.removeSubrange(range)
-                    }
-
+                    let rawTitle = try option.text()
                     tempChapters.append(AO3ChapterInfo(
                         id: chapterID,
-                        number: chapterNumber,
-                        title: chapterTitle
+                        number: index + 1,
+                        title: stripChapterNumberPrefix(from: rawTitle)
                     ))
                 }
             }
-        } else {
-            // Single-chapter work (no dropdown)
-            tempChapters.append(AO3ChapterInfo(
-                id: workID,
-                number: 1,
-                title: try parseTitle(from: document)
-            ))
+            if !tempChapters.isEmpty {
+                return tempChapters
+            }
         }
 
-        return tempChapters
+        // Single-chapter work (no chapter dropdown)
+        return [AO3ChapterInfo(id: workID, number: 1, title: fallbackTitle)]
     }
 
     private func parseWorkSkinCSS(from document: Document) throws -> String? {
-        if let styleTag = try document.select("style").first(where: { element in
-            (try? element.html().contains("#workskin")) ?? false
-        }) {
-            return try styleTag.html()
+        for styleTag in try document.select("style") {
+            let css = try styleTag.html()
+            if css.contains("#workskin") {
+                return css
+            }
         }
         return nil
     }
 
-    private func parseFirstChapterContent(from document: Document) throws -> (content: String?, html: String?) {
-        // The first chapter content is displayed on the work page in the [role=article] element
-        guard let article = try document.select("[role=article]").first() else {
+    private func parseFirstChapterContent(from scope: Element) throws -> (content: String?, html: String?) {
+        guard let article = try scope.select("[role=article]").first() else {
             return (nil, nil)
         }
 
-        // Strip the summary/notes preamble that AO3 injects at the top of the article.
-        // Structure: [h3.landmark] [summary <p>] [<hr>] [notes <p>] [<hr>] [chapter content...]
+        // AO3's chapters/_chapter.html.erb only places `<h3 class="landmark heading" id="work">Chapter Text</h3>`
+        // plus sanitized `chapter.content` inside `[role=article]` — never summary/notes.
+        // Removing only `h3.landmark` preserves author `<hr>` scene breaks intact.
         for landmark in try article.select("h3.landmark") {
             try landmark.remove()
         }
-        AO3WorkParser.stripLeadingPreamble(from: article)
 
-        // Get plain text content from paragraphs
-        let paragraphs = try article.select("p")
-        let contentArray = try paragraphs.map { try $0.text() }
-        let content = contentArray.joined(separator: "\n")
-
-        // Get full inner HTML to preserve all structure (divs, tables, images, etc.)
         let html = try article.html()
-
-        // Only return if we actually have content
-        guard !content.isEmpty else {
+        guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return (nil, nil)
+        }
+
+        let paragraphs = try article.select("p")
+        let content: String
+        if !paragraphs.isEmpty() {
+            content = try paragraphs.map { try $0.text() }.joined(separator: "\n")
+        } else {
+            content = try article.text()
         }
 
         return (content, html)
     }
 
-    private func parseFirstChapterNotes(from document: Document) throws -> [String] {
+    private func parseNotes(from scope: Element) throws -> [String] {
         var tempNotes: [String] = []
-        let notesModules = try document.select("div.notes.module")
-
-        for noteModule in notesModules {
+        for noteModule in try scope.select("div.notes.module") {
             if let userstuff = try noteModule.select(".userstuff").first() {
                 let paragraphs = try userstuff.select("p")
-                let noteText = try paragraphs.map { try $0.text() }.joined(separator: "\n")
+                let noteText: String
+                if !paragraphs.isEmpty() {
+                    noteText = try paragraphs.map { try $0.text() }.joined(separator: "\n")
+                } else {
+                    noteText = try userstuff.text()
+                }
                 if !noteText.isEmpty {
                     tempNotes.append(noteText)
                 }
             }
         }
-
         return tempNotes
     }
 
-    private func parseFirstChapterSummary(from document: Document) throws -> String {
-        if let summaryDiv = try document.select("div.summary.module").first(),
+    private func parseSummary(from scope: Element) throws -> String {
+        if let summaryDiv = try scope.select("div.summary.module").first(),
            let blockquote = try summaryDiv.select("blockquote.userstuff").first() {
             let paragraphs = try blockquote.select("p")
-            let summaryArray = try paragraphs.map { try $0.html() }
-            return summaryArray.joined(separator: "\n")
+            if !paragraphs.isEmpty() {
+                return try paragraphs.map { try $0.html() }.joined(separator: "\n")
+            }
+            return try blockquote.html()
         }
         return ""
     }
 
-    // MARK: - Preamble Stripping
+    // MARK: - Tag & String Helpers
 
-    /// Strips the leading summary and notes preamble from an article element.
-    /// AO3 places summary and notes as plain paragraphs at the top of the article,
-    /// separated by <hr> elements. This method removes everything up to and including
-    /// those <hr> separators, leaving only the actual chapter content.
-    static func stripLeadingPreamble(from article: Element) {
-        let children = article.getChildNodes()
-        var nodesToRemove: [Node] = []
-        var hrCount = 0
-
-        for child in children {
-            if let element = child as? Element {
-                let tag = element.tagName().lowercased()
-                if tag == "hr" {
-                    hrCount += 1
-                    nodesToRemove.append(child)
-                    if hrCount >= 2 {
-                        break
-                    }
-                } else {
-                    nodesToRemove.append(child)
-                }
-            } else if child is TextNode {
-                if hrCount < 2 {
-                    nodesToRemove.append(child)
-                }
-            }
-        }
-
-        guard hrCount > 0 else { return }
-
-        for node in nodesToRemove {
-            try? node.remove()
-        }
+    private func firstTag(_ cssClass: String, in metaDL: Element) throws -> String {
+        try metaDL.select("dd.\(cssClass).tags a.tag").first()?.text() ?? ""
     }
 
-    // MARK: - Tag Helpers
-
-    private func getArchiveTag(_ css: String, document: Document) throws -> String {
-        guard let element = try document.select("dd.\(css).tags").first(),
-              let ul = try element.select("ul").first(),
-              let li = try ul.select("li").first(),
-              let tag = try li.select("a.tag").first() else {
-            return ""
-        }
-        return try tag.text()
+    private func tagList(_ cssClass: String, in metaDL: Element) throws -> [String] {
+        try metaDL.select("dd.\(cssClass).tags a.tag").map { try $0.text() }
     }
 
-    private func getWorkTag(_ css: String, document: Document) throws -> String {
-        guard let element = try document.select("dd.\(css).tags").first(),
-              let ul = try element.select("ul").first(),
-              let li = try ul.select("li").first(),
-              let tag = try li.select("a.tag").first() else {
-            return ""
+    private func stripChapterNumberPrefix(from title: String) -> String {
+        let range = NSRange(title.startIndex..., in: title)
+        guard let match = Self.chapterPrefixRegex.firstMatch(in: title, range: range),
+              let swiftRange = Range(match.range, in: title) else {
+            return title
         }
-        return try tag.text()
+        var copy = title
+        copy.removeSubrange(swiftRange)
+        return copy
     }
 
-    private func getTagList(_ css: String, document: Document) throws -> [String] {
-        guard let element = try document.select("dd.\(css).tags").first(),
-              let ul = try element.select("ul").first() else {
-            return []
+    private func extractChapterID(fromHref href: String) -> Int? {
+        let range = NSRange(href.startIndex..., in: href)
+        guard let match = Self.chapterIDFromHrefRegex.firstMatch(in: href, range: range),
+              let captureRange = Range(match.range(at: 1), in: href) else {
+            return nil
         }
-        let items = try ul.select("li")
-        return try items.compactMap { try $0.select("a.tag").first()?.text() }
+        return Int(href[captureRange])
     }
 }

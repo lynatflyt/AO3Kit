@@ -1,7 +1,7 @@
 import Foundation
 import SwiftSoup
 
-/// Thread-safe cache configuration actor
+/// Thread-safe cache configuration actor.
 private actor AO3Configuration {
     static let shared = AO3Configuration()
     private var cache: AO3CacheProtocol?
@@ -11,35 +11,34 @@ private actor AO3Configuration {
     }
 
     func getCache() -> AO3CacheProtocol? {
-        return cache
+        cache
     }
 }
 
-/// Main API class for interacting with Archive of Our Own (AO3)
+/// Combined result returned by `AO3.getFullWork(_:disableWorkSkin:)`, fetched in a single HTTP request.
+public struct AO3FullWorkResult: Sendable {
+    public let work: AO3Work
+    public let chapters: [AO3Chapter]
+}
+
+/// Main API entry point for interacting with Archive of Our Own (AO3).
 public struct AO3 {
-    /// Configure the cache for AO3 requests
-    /// - Parameter cache: The cache implementation to use, or nil to disable caching
-    /// - Note: This should be called once at app startup before making any requests
+    /// Configures the cache for AO3 requests. Call once at startup before making requests.
     public static func configure(cache: AO3CacheProtocol?) async {
         await AO3Configuration.shared.setCache(cache)
     }
 
-    /// Retrieves a work by its ID
-    /// - Parameter workID: The work ID to retrieve
-    /// - Returns: An AO3Work object containing work metadata
-    /// - Throws: AO3Exception if the work cannot be retrieved
+    // MARK: - Works & Chapters
+
+    /// Retrieves a work by its ID, caching both the work and its first chapter when present.
     public static func getWork(_ workID: Int) async throws -> AO3Work {
-        // Check cache first
         if let cached = await AO3Configuration.shared.getCache()?.getWork(workID) {
             return cached
         }
 
-        // Cache miss or no cache - fetch from network
         do {
             let work = try await AO3Work(id: workID)
 
-            // Cache the first chapter if we parsed content from the work page
-            // This avoids a duplicate request when user opens the chapter
             if let content = work.firstChapterContent,
                let html = work.firstChapterHTML,
                let firstChapterInfo = work.chapters.first {
@@ -56,7 +55,6 @@ public struct AO3 {
                 await AO3Configuration.shared.getCache()?.setChapter(chapter)
             }
 
-            // Store work in cache if available
             await AO3Configuration.shared.getCache()?.setWork(work)
             return work
         } catch let error as AO3Exception {
@@ -66,30 +64,134 @@ public struct AO3 {
         }
     }
 
-    /// Retrieves a user by their username
-    /// - Parameter username: The username to retrieve
-    /// - Returns: An AO3User object containing user information
-    /// - Throws: AO3Exception if the user cannot be retrieved
-    public static func getUser(_ username: String) async throws -> AO3User {
-        return try await getPseud(username: username, pseud: username)
+    /// Fetches a work's metadata AND all chapters in a **single** HTTP request via `?view_full_work=true&view_adult=true`.
+    /// Also avoids the chapter-1 redirect and caches both the work and every chapter.
+    /// - Parameters:
+    ///   - workID: The AO3 work ID.
+    ///   - disableWorkSkin: Pass `true` (`style=disable`) to skip downloading inline work skin CSS.
+    public static func getFullWork(_ workID: Int, disableWorkSkin: Bool = false) async throws -> AO3FullWorkResult {
+        var urlString = "\(AO3Utils.baseURL)/works/\(workID)?view_adult=true&view_full_work=true"
+        if disableWorkSkin {
+            urlString += "&style=disable"
+        }
+
+        let response = try await AO3Utils.get(urlString)
+        guard response.statusCode == 200 else {
+            if response.statusCode == 404 {
+                throw AO3Exception.invalidStatusCode(404, "Cannot find work with specified ID")
+            }
+            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+        }
+
+        guard let body = String(data: response.data, encoding: .utf8) else {
+            throw AO3Exception.noBodyReturned
+        }
+
+        do {
+            let document = try SwiftSoup.parse(body)
+            await AO3.validateSession(from: document)
+
+            let work = try await AO3Work(id: workID, document: document, includeFirstChapter: false)
+            let chapters = try AO3ChapterParser().parseAllChapters(from: document, workID: workID)
+
+            if let first = chapters.first {
+                work.firstChapterContent = first.content
+                work.firstChapterHTML = first.contentHTML
+                work.firstChapterNotes = first.notes
+                work.firstChapterSummary = first.summary
+            }
+
+            // Reconcile chapter list if `?view_full_work=true` omitted `#selected_id` dropdown
+            if work.chapters.count <= 1 && chapters.count > 1 {
+                work.chapters = chapters.map {
+                    AO3ChapterInfo(id: $0.id, number: $0.number, title: $0.title)
+                }
+            }
+
+            let cache = await AO3Configuration.shared.getCache()
+            await cache?.setWork(work)
+            for chapter in chapters {
+                await cache?.setChapter(chapter)
+            }
+
+            return AO3FullWorkResult(work: work, chapters: chapters)
+        } catch let error as AO3Exception {
+            throw error
+        } catch {
+            throw AO3Exception.parsingError("Failed to parse full work.", error)
+        }
     }
 
-    /// Retrieves a user with a specific pseudonym
-    /// - Parameters:
-    ///   - username: The username
-    ///   - pseud: The pseudonym
-    /// - Returns: An AO3User object containing user information
-    /// - Throws: AO3Exception if the user cannot be retrieved
+    /// Lightweight chapter-index fetch via `GET /works/:id/navigate`.
+    /// On AO3's backend (`works_controller.rb`), this query selects only chapter metadata (`id, title, position, published_at`)
+    /// and **never reads `chapters.content`** from MySQL — ideal for chapter update checks.
+    public static func getWorkChapters(_ workID: Int) async throws -> [AO3ChapterInfo] {
+        let urlString = "\(AO3Utils.baseURL)/works/\(workID)/navigate?view_adult=true"
+        let response = try await AO3Utils.get(urlString)
+
+        guard response.statusCode == 200 else {
+            if response.statusCode == 404 {
+                throw AO3Exception.invalidStatusCode(404, "Cannot find work with specified ID")
+            }
+            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+        }
+
+        guard let body = String(data: response.data, encoding: .utf8) else {
+            throw AO3Exception.noBodyReturned
+        }
+
+        do {
+            let document = try SwiftSoup.parse(body)
+            await AO3.validateSession(from: document)
+            return try AO3WorkParser().parseNavigateChapters(from: document, workID: workID)
+        } catch let error as AO3Exception {
+            throw error
+        } catch {
+            throw AO3Exception.parsingError("Failed to parse chapter navigation.", error)
+        }
+    }
+
+    /// Fetches AO3's nginx-cached, chrome-free HTML download (`/downloads/:id/<file_name>.html`)
+    /// containing only the work preface, work skin CSS, and all chapters without site navigation or global CSS.
+    /// - Note: Only use for HTML; never request `.epub`/`.pdf` which run Calibre on AO3 servers.
+    public static func getWorkDownloadHTML(
+        workID: Int,
+        title: String,
+        updatedAt: Date? = nil
+    ) async throws -> String {
+        let fileName = AO3Utils.downloadFileName(for: title, workID: workID)
+        let encodedName = AO3Utils.pathComponentEncode(fileName)
+        var urlString = "\(AO3Utils.baseURL)/downloads/\(workID)/\(encodedName).html"
+        if let updatedAt {
+            urlString += "?updated_at=\(Int(updatedAt.timeIntervalSince1970))"
+        }
+
+        let response = try await AO3Utils.get(urlString)
+        guard response.statusCode == 200 else {
+            throw AO3Exception.invalidStatusCode(response.statusCode, "Failed to fetch work HTML download")
+        }
+
+        guard let html = String(data: response.data, encoding: .utf8), !html.isEmpty else {
+            throw AO3Exception.noBodyReturned
+        }
+        return html
+    }
+
+    // MARK: - Users
+
+    /// Retrieves a user by their username.
+    public static func getUser(_ username: String) async throws -> AO3User {
+        try await getPseud(username: username, pseud: username)
+    }
+
+    /// Retrieves a user with a specific pseudonym.
     public static func getPseud(username: String, pseud: String) async throws -> AO3User {
-        // Check cache first
         if let cached = await AO3Configuration.shared.getCache()?.getUser(username: username, pseud: pseud) {
             return cached
         }
 
-        // Cache miss or no cache - fetch from network
         do {
             let user = try await AO3User(username: username, pseud: pseud)
-            // Store in cache if available
             await AO3Configuration.shared.getCache()?.setUser(user)
             return user
         } catch let error as AO3Exception {
@@ -99,50 +201,18 @@ public struct AO3 {
         }
     }
 
-    // MARK: - User Works & Bookmarks
+    // MARK: - User Works, Bookmarks & History
 
-    /// Retrieves a paginated list of works by a user
-    /// - Parameters:
-    ///   - username: The username to get works for
-    ///   - page: Page number (1-indexed, default 1)
-    /// - Returns: AO3WorksResult containing works and pagination info
-    /// - Throws: AO3Exception if the works cannot be retrieved
-    public static func getUserWorks(
-        username: String,
-        page: Int = 1
-    ) async throws -> AO3WorksResult {
+    /// Retrieves a paginated list of works by a user.
+    public static func getUserWorks(username: String, page: Int = 1) async throws -> AO3WorksResult {
         do {
-            var urlString = "https://archiveofourown.org/users/\(username)/works"
-            if page > 1 {
-                urlString += "?page=\(page)"
-            }
+            let document = try await fetchUserListingDocument(username: username, path: "works", page: page)
+            let result = try AO3SearchResultParser().parseSearchResultsWithPagination(from: document)
 
-            let (data, statusCode) = try await AO3Utils.syncRequest(urlString)
-
-            guard statusCode == 200 else {
-                if statusCode == 404 {
-                    throw AO3Exception.userNotFound(username)
-                }
-                throw AO3Exception.invalidStatusCode(statusCode, nil)
-            }
-
-            guard let body = String(data: data, encoding: .utf8) else {
-                throw AO3Exception.noBodyReturned
-            }
-
-            let document = try SwiftSoup.parse(body)
-
-            // Passively validate session from the parsed page
-            await AO3.validateSession(from: document)
-
-            let parser = AO3SearchResultParser()
-            let result = try parser.parseSearchResultsWithPagination(from: document)
-
-            // Cache the parsed works
+            let cache = await AO3Configuration.shared.getCache()
             for work in result.works {
-                await AO3Configuration.shared.getCache()?.setWork(work)
+                await cache?.setWork(work)
             }
-
             return result
         } catch let error as AO3Exception {
             throw error
@@ -151,48 +221,16 @@ public struct AO3 {
         }
     }
 
-    /// Retrieves a paginated list of bookmarks by a user
-    /// - Parameters:
-    ///   - username: The username to get bookmarks for
-    ///   - page: Page number (1-indexed, default 1)
-    /// - Returns: AO3WorksResult containing bookmarked works and pagination info
-    /// - Throws: AO3Exception if the bookmarks cannot be retrieved
-    public static func getUserBookmarks(
-        username: String,
-        page: Int = 1
-    ) async throws -> AO3WorksResult {
+    /// Retrieves a paginated list of bookmarks by a user.
+    public static func getUserBookmarks(username: String, page: Int = 1) async throws -> AO3WorksResult {
         do {
-            var urlString = "https://archiveofourown.org/users/\(username)/bookmarks"
-            if page > 1 {
-                urlString += "?page=\(page)"
-            }
+            let document = try await fetchUserListingDocument(username: username, path: "bookmarks", page: page)
+            let result = try AO3BookmarkParser().parseBookmarksWithPagination(from: document)
 
-            let (data, statusCode) = try await AO3Utils.syncRequest(urlString)
-
-            guard statusCode == 200 else {
-                if statusCode == 404 {
-                    throw AO3Exception.userNotFound(username)
-                }
-                throw AO3Exception.invalidStatusCode(statusCode, nil)
-            }
-
-            guard let body = String(data: data, encoding: .utf8) else {
-                throw AO3Exception.noBodyReturned
-            }
-
-            let document = try SwiftSoup.parse(body)
-
-            // Passively validate session from the parsed page
-            await AO3.validateSession(from: document)
-
-            let parser = AO3BookmarkParser()
-            let result = try parser.parseBookmarksWithPagination(from: document)
-
-            // Cache the parsed works
+            let cache = await AO3Configuration.shared.getCache()
             for work in result.works {
-                await AO3Configuration.shared.getCache()?.setWork(work)
+                await cache?.setWork(work)
             }
-
             return result
         } catch let error as AO3Exception {
             throw error
@@ -201,59 +239,16 @@ public struct AO3 {
         }
     }
 
-    /// Retrieves a paginated list of reading history for a user
-    /// - Parameters:
-    ///   - username: The username to get reading history for
-    ///   - page: Page number (1-indexed, default 1)
-    /// - Returns: AO3WorksResult containing works from reading history and pagination info
-    /// - Throws: AO3Exception.notAuthenticated if not logged in (302 redirect to login)
-    /// - Note: Reading history is private and requires authentication as the user
-    public static func getUserReadings(
-        username: String,
-        page: Int = 1
-    ) async throws -> AO3WorksResult {
+    /// Retrieves a paginated list of reading history for a user.
+    public static func getUserReadings(username: String, page: Int = 1) async throws -> AO3WorksResult {
         do {
-            var urlString = "https://archiveofourown.org/users/\(username)/readings"
-            if page > 1 {
-                urlString += "?page=\(page)"
-            }
+            let document = try await fetchAuthenticatedUserListingDocument(username: username, path: "readings", page: page)
+            let result = try AO3SearchResultParser().parseSearchResultsWithPagination(from: document)
 
-            let (data, statusCode, wasRedirected) = try await AO3Utils.syncRequestWithRedirectInfo(urlString)
-
-            // 302 redirect typically means we're not authenticated and being sent to login
-            if wasRedirected {
-                throw AO3Exception.notAuthenticated
-            }
-
-            guard statusCode == 200 else {
-                if statusCode == 404 {
-                    throw AO3Exception.userNotFound(username)
-                }
-                throw AO3Exception.invalidStatusCode(statusCode, nil)
-            }
-
-            guard let body = String(data: data, encoding: .utf8) else {
-                throw AO3Exception.noBodyReturned
-            }
-
-            let document = try SwiftSoup.parse(body)
-
-            // Check if we were redirected to login page (backup check)
-            if let loginForm = try? document.select("form#new_user_session").first(), loginForm != nil {
-                throw AO3Exception.notAuthenticated
-            }
-
-            // Passively validate session from the parsed page
-            await AO3.validateSession(from: document)
-
-            let parser = AO3SearchResultParser()
-            let result = try parser.parseSearchResultsWithPagination(from: document)
-
-            // Cache the parsed works
+            let cache = await AO3Configuration.shared.getCache()
             for work in result.works {
-                await AO3Configuration.shared.getCache()?.setWork(work)
+                await cache?.setWork(work)
             }
-
             return result
         } catch let error as AO3Exception {
             throw error
@@ -262,54 +257,11 @@ public struct AO3 {
         }
     }
 
-    /// Retrieves a paginated list of reading history for a user (type-safe version)
-    /// - Parameters:
-    ///   - username: The username to get reading history for
-    ///   - page: Page number (1-indexed, default 1)
-    /// - Returns: AO3HistoryResult containing history entries with guaranteed lastVisitedDate
-    /// - Throws: AO3Exception.notAuthenticated if not logged in (302 redirect to login)
-    /// - Note: Reading history is private and requires authentication as the user
-    public static func getUserHistory(
-        username: String,
-        page: Int = 1
-    ) async throws -> AO3HistoryResult {
+    /// Retrieves a paginated list of reading history for a user (type-safe version).
+    public static func getUserHistory(username: String, page: Int = 1) async throws -> AO3HistoryResult {
         do {
-            var urlString = "https://archiveofourown.org/users/\(username)/readings"
-            if page > 1 {
-                urlString += "?page=\(page)"
-            }
-
-            let (data, statusCode, wasRedirected) = try await AO3Utils.syncRequestWithRedirectInfo(urlString)
-
-            // 302 redirect typically means we're not authenticated and being sent to login
-            if wasRedirected {
-                throw AO3Exception.notAuthenticated
-            }
-
-            guard statusCode == 200 else {
-                if statusCode == 404 {
-                    throw AO3Exception.userNotFound(username)
-                }
-                throw AO3Exception.invalidStatusCode(statusCode, nil)
-            }
-
-            guard let body = String(data: data, encoding: .utf8) else {
-                throw AO3Exception.noBodyReturned
-            }
-
-            let document = try SwiftSoup.parse(body)
-
-            // Check if we were redirected to login page (backup check)
-            if let loginForm = try? document.select("form#new_user_session").first(), loginForm != nil {
-                throw AO3Exception.notAuthenticated
-            }
-
-            // Passively validate session from the parsed page
-            await AO3.validateSession(from: document)
-
-            let parser = AO3SearchResultParser()
-            return try parser.parseHistoryResultWithPagination(from: document)
-
+            let document = try await fetchAuthenticatedUserListingDocument(username: username, path: "readings", page: page)
+            return try AO3SearchResultParser().parseHistoryResultWithPagination(from: document)
         } catch let error as AO3Exception {
             throw error
         } catch {
@@ -317,43 +269,11 @@ public struct AO3 {
         }
     }
 
-    /// Retrieves a paginated list of bookmarks by a user (type-safe version)
-    /// - Parameters:
-    ///   - username: The username to get bookmarks for
-    ///   - page: Page number (1-indexed, default 1)
-    /// - Returns: AO3BookmarksResult containing bookmark entries with metadata
-    /// - Throws: AO3Exception if the bookmarks cannot be retrieved
-    public static func getUserBookmarksTyped(
-        username: String,
-        page: Int = 1
-    ) async throws -> AO3BookmarksResult {
+    /// Retrieves a paginated list of bookmarks by a user (type-safe version).
+    public static func getUserBookmarksTyped(username: String, page: Int = 1) async throws -> AO3BookmarksResult {
         do {
-            var urlString = "https://archiveofourown.org/users/\(username)/bookmarks"
-            if page > 1 {
-                urlString += "?page=\(page)"
-            }
-
-            let (data, statusCode) = try await AO3Utils.syncRequest(urlString)
-
-            guard statusCode == 200 else {
-                if statusCode == 404 {
-                    throw AO3Exception.userNotFound(username)
-                }
-                throw AO3Exception.invalidStatusCode(statusCode, nil)
-            }
-
-            guard let body = String(data: data, encoding: .utf8) else {
-                throw AO3Exception.noBodyReturned
-            }
-
-            let document = try SwiftSoup.parse(body)
-
-            // Passively validate session from the parsed page
-            await AO3.validateSession(from: document)
-
-            let parser = AO3BookmarkParser()
-            return try parser.parseBookmarksResultWithPagination(from: document)
-
+            let document = try await fetchUserListingDocument(username: username, path: "bookmarks", page: page)
+            return try AO3BookmarkParser().parseBookmarksResultWithPagination(from: document)
         } catch let error as AO3Exception {
             throw error
         } catch {
@@ -361,26 +281,17 @@ public struct AO3 {
         }
     }
 
-    /// Internal method to get a chapter with caching support
-    /// - Parameters:
-    ///   - workID: The work ID
-    ///   - chapterID: The chapter ID
-    /// - Returns: An AO3Chapter object
-    /// - Throws: AO3Exception if the chapter cannot be retrieved
+    // MARK: - Internal Chapter Fetch
+
     internal static func getChapter(workID: Int, chapterID: Int) async throws -> AO3Chapter {
-        // Check cache first
-        if let cached = await AO3Configuration.shared.getCache()?.getChapter(workID: workID, chapterID: chapterID) {
+        let cache = await AO3Configuration.shared.getCache()
+        if let cached = await cache?.getChapter(workID: workID, chapterID: chapterID) {
             return cached
         }
 
-        // Cache miss or no cache - fetch from network
         let chapter = try await AO3Chapter(workID: workID, chapterID: chapterID)
 
-        // If we parsed work metadata from the chapter page, refresh the work cache
-        // This keeps work stats (kudos, hits, etc.) fresh without extra requests
         if let parsedWork = chapter.parsedWork {
-            // Also cache the current chapter in the work's first chapter data
-            // so it's available if this chapter is the first one
             if let firstChapterInfo = parsedWork.chapters.first,
                firstChapterInfo.id == chapterID {
                 parsedWork.firstChapterContent = chapter.content
@@ -388,64 +299,33 @@ public struct AO3 {
                 parsedWork.firstChapterNotes = chapter.notes
                 parsedWork.firstChapterSummary = chapter.summary
             }
-            await AO3Configuration.shared.getCache()?.setWork(parsedWork)
+            await cache?.setWork(parsedWork)
         }
 
-        // Store chapter in cache
-        await AO3Configuration.shared.getCache()?.setChapter(chapter)
+        await cache?.setChapter(chapter)
         return chapter
     }
 
-    /// Searches for works matching the given query (simple search)
-    /// - Parameters:
-    ///   - query: The search query
-    ///   - warnings: Optional set of warning filters
-    ///   - rating: Optional rating filter (only one can be selected)
-    /// - Returns: Array of AO3Work objects matching the search criteria
-    /// - Throws: AO3Exception if the search fails
+    // MARK: - Search
+
     public static func searchWork(
         query: String,
         warnings: Set<AO3Warning> = [],
         rating: AO3Rating? = nil
     ) async throws -> [AO3Work] {
-        do {
-            return try await performSearch(query: query, warnings: warnings, rating: rating)
-        } catch let error as AO3Exception {
-            throw error
-        } catch {
-            throw AO3Exception.parsingError("Failed to search for works! Most likely a parsing error!", error)
-        }
+        var filters = AO3SearchFilters()
+        filters.warnings = warnings
+        filters.rating = rating
+        return try await searchWork(query: query, filters: filters)
     }
 
-    /// Searches for works with advanced filters
-    /// - Parameters:
-    ///   - query: The main search query
-    ///   - filters: Advanced search filters
-    /// - Returns: Array of AO3Work objects matching the search criteria
-    /// - Throws: AO3Exception if the search fails
     public static func searchWork(
         query: String,
         filters: AO3SearchFilters
     ) async throws -> [AO3Work] {
-        do {
-            return try await performAdvancedSearch(query: query, filters: filters)
-        } catch let error as AO3Exception {
-            throw error
-        } catch {
-            throw AO3Exception.parsingError("Failed to search for works! Most likely a parsing error!", error)
-        }
+        try await searchWorkPaginated(query: query, page: 1, filters: filters).works
     }
 
-    // MARK: - Paginated Search
-
-    /// Searches for works with pagination support (simple search)
-    /// - Parameters:
-    ///   - query: The search query
-    ///   - page: Page number (1-indexed, default 1)
-    ///   - warnings: Optional set of warning filters
-    ///   - rating: Optional rating filter
-    /// - Returns: AO3WorksResult containing works and pagination info
-    /// - Throws: AO3Exception if the search fails
     public static func searchWorkPaginated(
         query: String,
         page: Int = 1,
@@ -455,135 +335,130 @@ public struct AO3 {
         var filters = AO3SearchFilters()
         filters.warnings = warnings
         filters.rating = rating
-
         return try await searchWorkPaginated(query: query, page: page, filters: filters)
     }
 
-    /// Searches for works with advanced filters and pagination support
-    /// - Parameters:
-    ///   - query: The main search query
-    ///   - page: Page number (1-indexed, default 1)
-    ///   - filters: Advanced search filters
-    /// - Returns: AO3WorksResult containing works and pagination info
-    /// - Throws: AO3Exception if the search fails
     public static func searchWorkPaginated(
         query: String,
         page: Int = 1,
         filters: AO3SearchFilters
     ) async throws -> AO3WorksResult {
         do {
-            return try await performAdvancedSearchPaginated(query: query, page: page, filters: filters)
+            var components: [String] = []
+            if page > 1 {
+                components.append("page=\(page)")
+            }
+            if !query.isEmpty {
+                components.append("work_search%5Bquery%5D=\(AO3Utils.ao3URLEncode(query))")
+            }
+            components.append(filters.buildURLParameters())
+
+            let urlString = "\(AO3Utils.baseURL)/works/search?\(components.joined(separator: "&"))"
+            return try await executeSearchPaginated(urlString: urlString)
         } catch let error as AO3Exception {
             throw error
         } catch {
             throw AO3Exception.parsingError("Failed to search for works! Most likely a parsing error!", error)
         }
-    }
-
-    private static func performSearch(
-        query: String,
-        warnings: Set<AO3Warning>,
-        rating: AO3Rating?
-    ) async throws -> [AO3Work] {
-        // Use the same format as advanced search for consistency with AO3's actual search URLs
-        var filters = AO3SearchFilters()
-        filters.warnings = warnings
-        filters.rating = rating
-
-        return try await performAdvancedSearch(query: query, filters: filters)
-    }
-
-    private static func performAdvancedSearch(
-        query: String,
-        filters: AO3SearchFilters
-    ) async throws -> [AO3Work] {
-        let result = try await performAdvancedSearchPaginated(query: query, page: 1, filters: filters)
-        return result.works
-    }
-
-    private static func performAdvancedSearchPaginated(
-        query: String,
-        page: Int,
-        filters: AO3SearchFilters
-    ) async throws -> AO3WorksResult {
-        var urlString = "https://archiveofourown.org/works/search?"
-
-        // Add page parameter
-        if page > 1 {
-            urlString += "page=\(page)&"
-        }
-
-        urlString += "work_search%5Bquery%5D="
-        urlString += AO3Utils.ao3URLEncode(query)
-        urlString += "&"
-        urlString += filters.buildURLParameters()
-
-        return try await executeSearchPaginated(urlString: urlString)
     }
 
     // MARK: - Autocomplete
 
-    /// Fetches autocomplete suggestions for tags
-    /// - Parameters:
-    ///   - type: The type of autocomplete (fandom, relationship, character, freeform)
-    ///   - term: The search term to get suggestions for
-    /// - Returns: Array of tag name suggestions
-    /// - Throws: AO3Exception if the request fails
+    /// Fetches autocomplete suggestions for tags via AO3's Redis-backed `.json` endpoint (zero auth required).
     public static func autocomplete(
         type: AO3AutocompleteType,
         term: String
     ) async throws -> [String] {
         guard !term.isEmpty else { return [] }
 
-        let encodedTerm = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? term
-        let urlString = "https://archiveofourown.org/autocomplete/\(type.rawValue).json?term=\(encodedTerm)"
+        let encodedTerm = AO3Utils.formURLEncode(term)
+        let urlString = "\(AO3Utils.baseURL)/autocomplete/\(type.rawValue).json?term=\(encodedTerm)"
 
-        let (data, statusCode) = try await AO3Utils.syncRequest(urlString)
-
-        guard statusCode == 200 else {
-            throw AO3Exception.invalidStatusCode(statusCode, nil)
+        let response = try await AO3Utils.get(urlString, headers: ["Accept": "application/json"])
+        guard response.statusCode == 200 else {
+            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
         }
 
-        // Parse JSON response: [{"id": "Tag Name", "name": "Tag Name"}, ...]
         struct AutocompleteResult: Decodable {
             let id: String
             let name: String
         }
 
-        let results = try AO3Utils.jsonDecoder.decode([AutocompleteResult].self, from: data)
-        return results.map { $0.name }
+        let results = try AO3Utils.jsonDecoder.decode([AutocompleteResult].self, from: response.data)
+        return results.map(\.name)
     }
 
-    // MARK: - Search Implementation
+    // MARK: - Private Listing Helpers
 
-    private static func executeSearch(urlString: String) async throws -> [AO3Work] {
-        let result = try await executeSearchPaginated(urlString: urlString)
-        return result.works
-    }
+    private static func fetchUserListingDocument(username: String, path: String, page: Int) async throws -> Document {
+        let urlString = AO3Utils.paginatedUserURL(username: username, path: path, page: page)
+        let response = try await AO3Utils.get(urlString)
 
-    private static func executeSearchPaginated(urlString: String) async throws -> AO3WorksResult {
-        let (data, statusCode) = try await AO3Utils.syncRequest(urlString)
-
-        guard statusCode == 200 else {
-            throw AO3Exception.invalidStatusCode(statusCode, nil)
+        guard response.statusCode == 200 else {
+            if response.statusCode == 404 {
+                throw AO3Exception.userNotFound(username)
+            }
+            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
         }
 
-        guard let body = String(data: data, encoding: .utf8) else {
+        guard let body = String(data: response.data, encoding: .utf8) else {
             throw AO3Exception.noBodyReturned
         }
 
         let document = try SwiftSoup.parse(body)
+        await AO3.validateSession(from: document)
+        return document
+    }
 
-        // Passively validate session from the parsed page
+    /// Fetches a private user listing without following 302 redirects to `/users/login`,
+    /// saving a full login-page HTML download when unauthenticated.
+    private static func fetchAuthenticatedUserListingDocument(username: String, path: String, page: Int) async throws -> Document {
+        let urlString = AO3Utils.paginatedUserURL(username: username, path: path, page: page)
+        let response = try await AO3Utils.get(urlString, followRedirects: false)
+
+        if (300...399).contains(response.statusCode) {
+            throw AO3Exception.notAuthenticated
+        }
+
+        guard response.statusCode == 200 else {
+            if response.statusCode == 404 {
+                throw AO3Exception.userNotFound(username)
+            }
+            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+        }
+
+        guard let body = String(data: response.data, encoding: .utf8) else {
+            throw AO3Exception.noBodyReturned
+        }
+
+        let document = try SwiftSoup.parse(body)
+        if try document.select("form#new_user_session").first() != nil {
+            throw AO3Exception.notAuthenticated
+        }
+
+        await AO3.validateSession(from: document)
+        return document
+    }
+
+    private static func executeSearchPaginated(urlString: String) async throws -> AO3WorksResult {
+        let response = try await AO3Utils.get(urlString)
+
+        guard response.statusCode == 200 else {
+            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+        }
+
+        guard let body = String(data: response.data, encoding: .utf8) else {
+            throw AO3Exception.noBodyReturned
+        }
+
+        let document = try SwiftSoup.parse(body)
         await AO3.validateSession(from: document)
 
-        // Parse work metadata and pagination from the search result page
-        let parser = AO3SearchResultParser()
-        let result = try parser.parseSearchResultsWithPagination(from: document)
+        let result = try AO3SearchResultParser().parseSearchResultsWithPagination(from: document)
 
-        // Cache the parsed works if caching is enabled
+        let cache = await AO3Configuration.shared.getCache()
         for work in result.works {
-            await AO3Configuration.shared.getCache()?.setWork(work)
+            await cache?.setWork(work)
         }
 
         return result
@@ -591,22 +466,14 @@ public struct AO3 {
 
     // MARK: - Kudos Info
 
-    /// Information about kudos state parsed from a work page
-    public struct KudosInfo {
-        /// The authenticity token for leaving kudos, if available.
-        /// If nil, the user has likely already left kudos on this work.
+    public struct KudosInfo: Sendable {
         public let authenticityToken: String?
 
-        /// Whether the user has likely already left kudos on this work.
-        /// Determined by checking if the kudos form is present on the page.
         public var userHasLeftKudos: Bool {
             authenticityToken == nil
         }
     }
 
-    /// Parses kudos-related info from a work page HTML document.
-    /// - Parameter document: The parsed SwiftSoup Document from a work page
-    /// - Returns: KudosInfo containing the authenticity token (if kudos can be left)
     public static func parseKudosInfo(from document: Document) -> KudosInfo {
         KudosInfo(authenticityToken: AO3WorkParser.parseKudosToken(from: document))
     }

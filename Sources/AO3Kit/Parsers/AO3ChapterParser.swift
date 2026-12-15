@@ -1,120 +1,182 @@
 import Foundation
 import SwiftSoup
 
-/// Parses AO3 chapter HTML into structured data
+/// Parses AO3 single-chapter and full-work (`?view_full_work=true`) HTML into `AO3Chapter` models.
 internal struct AO3ChapterParser {
-    // Static regex to avoid expensive re-compilation
     private static let chapterTitleRegex = try! NSRegularExpression(
-        pattern: #"^Chapter\s+(\d+)(?::\s*(.*))?$"#,
-        options: []
+        pattern: #"^Chapter\s+(\d+)(?::\s*(.*))?$"#
+    )
+    private static let chapterIDFromHrefRegex = try! NSRegularExpression(
+        pattern: #"/chapters/(\d+)"#
     )
 
+    /// Parses a single chapter page document into `chapter`.
     func parse(document: Document, into chapter: AO3Chapter) throws {
-        let (number, title) = try parseChapterInfo(from: document)
+        let scope: Element = (try? document.getElementById("chapters")) ?? document
+
+        let (number, title) = try parseChapterInfo(from: scope)
         chapter.number = number
         chapter.title = title
 
-        // Parse notes and summary first since they use selectors outside [role=article].
-        // parseContent/parseContentHTML mutate the article element to strip preamble,
-        // so they must run after notes/summary extraction.
-        chapter.notes = try parseNotes(from: document)
-        chapter.summary = try parseSummary(from: document)
-        chapter.content = try parseContent(from: document)
-        chapter.contentHTML = try parseContentHTML(from: document)
+        chapter.notes = try parseNotes(from: scope)
+        chapter.summary = try parseSummary(from: scope)
+
+        let (content, html) = try parseArticle(from: scope)
+        chapter.content = content
+        chapter.contentHTML = html
     }
 
-    // MARK: - Parsing Methods
+    /// Parses every chapter from a `?view_full_work=true` document in a single pass.
+    func parseAllChapters(from document: Document, workID: Int) throws -> [AO3Chapter] {
+        guard let chaptersContainer = try document.getElementById("chapters") else {
+            return []
+        }
 
-    private func parseChapterInfo(from document: Document) throws -> (number: Int, title: String) {
-        guard let prefaceDiv = try document.select("div.chapter.preface.group").first(),
-              let h3 = try prefaceDiv.select("h3").first() else {
+        let chapterDivs = try chaptersContainer.select("> div.chapter")
+        if !chapterDivs.isEmpty() {
+            var chapters: [AO3Chapter] = []
+            chapters.reserveCapacity(chapterDivs.size())
+
+            for (index, chapterDiv) in chapterDivs.enumerated() {
+                let (parsedNumber, title) = try parseChapterInfo(from: chapterDiv)
+                let number = parsedNumber > 0 ? parsedNumber : (index + 1)
+
+                // Chapter link inside `<h3 class="title"><a href="/works/.../chapters/:id">`
+                let chapterID = try extractChapterID(from: chapterDiv) ?? (workID + index)
+                let notes = try parseNotes(from: chapterDiv)
+                let summary = try parseSummary(from: chapterDiv)
+                let (content, html) = try parseArticle(from: chapterDiv)
+
+                chapters.append(AO3Chapter(
+                    workID: workID,
+                    chapterID: chapterID,
+                    number: number,
+                    title: title,
+                    content: content,
+                    contentHTML: html,
+                    notes: notes,
+                    summary: summary
+                ))
+            }
+            return chapters
+        }
+
+        // Single-chapter work: `#chapters` contains `[role=article]` directly
+        let workskin: Element = (try? document.getElementById("workskin")) ?? document
+        let title = try workskin.select("h2.title.heading").first()?.text() ?? ""
+        let notes = try parseNotes(from: workskin)
+        let summary = try parseSummary(from: workskin)
+        let (content, html) = try parseArticle(from: chaptersContainer)
+
+        guard !html.isEmpty else { return [] }
+
+        return [
+            AO3Chapter(
+                workID: workID,
+                chapterID: workID,
+                number: 1,
+                title: title,
+                content: content,
+                contentHTML: html,
+                notes: notes,
+                summary: summary
+            )
+        ]
+    }
+
+    // MARK: - Private Parsing Helpers
+
+    private func parseChapterInfo(from scope: Element) throws -> (number: Int, title: String) {
+        guard let prefaceDiv = try scope.select("div.chapter.preface.group").first(),
+              let h3 = try prefaceDiv.select("h3.title, h3").first() else {
             return (1, "")
         }
 
-        // Get full text like "Chapter 1: The Text"
-        let fullText = try h3.text().trimmingCharacters(in: .whitespaces)
+        let fullText = try h3.text().trimmingCharacters(in: .whitespacesAndNewlines)
+        let range = NSRange(fullText.startIndex..., in: fullText)
 
-        // Use regex to extract chapter number and title
-        // Pattern matches "Chapter <number>: <title>" or just "Chapter <number>"
-        if let match = Self.chapterTitleRegex.firstMatch(in: fullText, range: NSRange(fullText.startIndex..., in: fullText)) {
-
-            // Extract chapter number
+        if let match = Self.chapterTitleRegex.firstMatch(in: fullText, range: range) {
             var chapterNumber = 1
             if let numberRange = Range(match.range(at: 1), in: fullText) {
                 chapterNumber = Int(fullText[numberRange]) ?? 1
             }
 
-            // Extract title (if present after colon)
             var chapterTitle = ""
             if match.numberOfRanges > 2,
                let titleRange = Range(match.range(at: 2), in: fullText) {
-                chapterTitle = String(fullText[titleRange]).trimmingCharacters(in: .whitespaces)
+                chapterTitle = String(fullText[titleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
             return (chapterNumber, chapterTitle)
         }
 
-        // Fallback: if pattern doesn't match, return defaults
         return (1, fullText)
     }
 
-    private func parseContent(from document: Document) throws -> String {
-        guard let article = try document.select("[role=article]").first() else {
-            return ""
+    /// Extracts both plain text and inner HTML in a single `[role=article]` lookup.
+    /// Removes only AO3's screen-reader `h3.landmark` heading; never strips `<hr>` scene breaks.
+    private func parseArticle(from scope: Element) throws -> (content: String, html: String) {
+        guard let article = try scope.select("[role=article]").first() else {
+            return ("", "")
         }
 
-        // Remove preamble (summary/notes) before extracting text content
         for landmark in try article.select("h3.landmark") {
             try landmark.remove()
         }
-        AO3WorkParser.stripLeadingPreamble(from: article)
 
+        let html = try article.html()
         let paragraphs = try article.select("p")
-        let contentArray = try paragraphs.map { try $0.text() }
-        return contentArray.joined(separator: "\n")
-    }
-
-    private func parseContentHTML(from document: Document) throws -> String {
-        guard let article = try document.select("[role=article]").first() else {
-            return ""
+        let content: String
+        if !paragraphs.isEmpty() {
+            content = try paragraphs.map { try $0.text() }.joined(separator: "\n")
+        } else {
+            content = try article.text()
         }
 
-        // AO3 injects summary and notes as bare <p> tags at the top of the article,
-        // separated by <hr> tags, before the actual chapter content.
-        // Structure: [h3.landmark] [summary <p>] [<hr>] [notes <p>] [<hr>] [chapter content...]
-        // We need to strip these out since they're already parsed into separate fields.
-        for landmark in try article.select("h3.landmark") {
-            try landmark.remove()
-        }
-        AO3WorkParser.stripLeadingPreamble(from: article)
-
-        return try article.html()
+        return (content, html)
     }
 
-    private func parseNotes(from document: Document) throws -> [String] {
+    private func parseNotes(from scope: Element) throws -> [String] {
         var tempNotes: [String] = []
-        let notesModules = try document.select("div.notes.module")
-
-        for noteModule in notesModules {
+        for noteModule in try scope.select("div.notes.module") {
             if let userstuff = try noteModule.select(".userstuff").first() {
                 let paragraphs = try userstuff.select("p")
-                let noteText = try paragraphs.map { try $0.text() }.joined(separator: "\n")
+                let noteText: String
+                if !paragraphs.isEmpty() {
+                    noteText = try paragraphs.map { try $0.text() }.joined(separator: "\n")
+                } else {
+                    noteText = try userstuff.text()
+                }
                 if !noteText.isEmpty {
                     tempNotes.append(noteText)
                 }
             }
         }
-
         return tempNotes
     }
 
-    private func parseSummary(from document: Document) throws -> String {
-        if let summaryDiv = try document.select("div.summary.module").first(),
+    private func parseSummary(from scope: Element) throws -> String {
+        if let summaryDiv = try scope.select("div.summary.module").first(),
            let blockquote = try summaryDiv.select("blockquote.userstuff").first() {
             let paragraphs = try blockquote.select("p")
-            let summaryArray = try paragraphs.map { try $0.html() }
-            return summaryArray.joined(separator: "\n")
+            if !paragraphs.isEmpty() {
+                return try paragraphs.map { try $0.html() }.joined(separator: "\n")
+            }
+            return try blockquote.html()
         }
         return ""
+    }
+
+    private func extractChapterID(from chapterDiv: Element) throws -> Int? {
+        guard let link = try chapterDiv.select("h3.title a[href*='/chapters/']").first() else {
+            return nil
+        }
+        let href = try link.attr("href")
+        let range = NSRange(href.startIndex..., in: href)
+        guard let match = Self.chapterIDFromHrefRegex.firstMatch(in: href, range: range),
+              let captureRange = Range(match.range(at: 1), in: href) else {
+            return nil
+        }
+        return Int(href[captureRange])
     }
 }

@@ -1,20 +1,20 @@
 import Foundation
-import SwiftUI
 
-/// Types of web content that require WKWebView rendering
+/// Types of HTML content that require WKWebView fallback rendering.
 public enum WebContentType: Sendable, Equatable {
     case table
     case image(src: String, alt: String?)
     case ruby
     case figure
     case embed
+    case workSkinBlock
     case unknownBlock
 }
 
-/// Intermediate representation of parsed HTML
+/// Intermediate representation of parsed AO3 HTML.
 public enum HTMLNode: Sendable {
-    // Block-level elements (create vertical spacing)
-    case paragraph(children: [HTMLNode])
+    // Block-level elements
+    case paragraph(children: [HTMLNode], alignment: AO3TextAlignment? = nil)
     case heading(level: Int, children: [HTMLNode])
     case blockquote(children: [HTMLNode])
     case codeBlock(code: String, language: String?)
@@ -25,17 +25,17 @@ public enum HTMLNode: Sendable {
     case div(children: [HTMLNode], attributes: [String: String])
     case details(summary: [HTMLNode], content: [HTMLNode])
 
-    // Web content (requires WKWebView)
+    // Web content (rendered in WKWebView fallback)
     case webContent(rawHTML: String, elementType: WebContentType)
 
-    // Inline elements (no line breaks)
+    // Inline elements
     case text(String)
     case formatted(children: [HTMLNode], style: TextStyle)
     case link(url: String, children: [HTMLNode])
     case lineBreak
     case span(children: [HTMLNode], className: String?)
 
-    /// Check if this node is a block-level element
+    /// Whether this node is a block-level element.
     public var isBlock: Bool {
         switch self {
         case .paragraph, .heading, .blockquote, .codeBlock,
@@ -47,7 +47,7 @@ public enum HTMLNode: Sendable {
     }
 }
 
-/// Accumulated text styling attributes
+/// Accumulated inline text styling attributes.
 public struct TextStyle: Sendable, Equatable {
     public var isBold: Bool = false
     public var isItalic: Bool = false
@@ -57,12 +57,12 @@ public struct TextStyle: Sendable, Equatable {
     public var isSubscript: Bool = false
     public var isCode: Bool = false
     public var color: ColorInfo? = nil
-    public var alignment: TextAlignment? = nil
+    public var alignment: AO3TextAlignment? = nil
     public var isRTL: Bool = false
 
     public init() {}
 
-    /// Merge styles (child inherits parent)
+    /// Merges child style overrides on top of this parent style.
     public func merging(_ other: TextStyle) -> TextStyle {
         var result = self
         if other.isBold { result.isBold = true }
@@ -79,7 +79,7 @@ public struct TextStyle: Sendable, Equatable {
     }
 }
 
-/// Color information for styling
+/// RGB color representation parsed from work skin CSS.
 public struct ColorInfo: Sendable, Equatable {
     public let red: Double
     public let green: Double
@@ -91,13 +91,18 @@ public struct ColorInfo: Sendable, Equatable {
         self.blue = blue
     }
 
-    /// Create color from hex string (without #)
+    /// Creates a `ColorInfo` from a 6-digit (or 3-digit) hex string, with or without `#`.
     public static func fromHex(_ hex: String) -> ColorInfo {
-        var hexSanitized = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        hexSanitized = hexSanitized.replacingOccurrences(of: "#", with: "")
+        var sanitized = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if sanitized.hasPrefix("#") {
+            sanitized.removeFirst()
+        }
+        if sanitized.count == 3 {
+            sanitized = sanitized.map { "\($0)\($0)" }.joined()
+        }
 
         var rgb: UInt64 = 0
-        Scanner(string: hexSanitized).scanHexInt64(&rgb)
+        Scanner(string: sanitized).scanHexInt64(&rgb)
 
         return ColorInfo(
             red: Double((rgb & 0xFF0000) >> 16) / 255.0,
@@ -105,22 +110,12 @@ public struct ColorInfo: Sendable, Equatable {
             blue: Double(rgb & 0x0000FF) / 255.0
         )
     }
-
-    /// Generate deterministic color from class name (fallback)
-    public static func fromClassName(_ className: String) -> ColorInfo {
-        let hash = className.hashValue
-        return ColorInfo(
-            red: Double((hash & 0xFF0000) >> 16) / 255.0,
-            green: Double((hash & 0x00FF00) >> 8) / 255.0,
-            blue: Double(hash & 0x0000FF) / 255.0
-        )
-    }
 }
 
-/// Text alignment options (internal use)
-public enum TextAlignment: Sendable {
-    case leading, center, trailing, justified
+/// Text alignment options for chapter rendering.
+public enum AO3TextAlignment: String, Sendable, Hashable {
+    case leading
+    case center
+    case trailing
+    case justified
 }
-
-/// Public text alignment type for external use
-public typealias AO3TextAlignment = TextAlignment
