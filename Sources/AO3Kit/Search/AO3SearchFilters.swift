@@ -1,7 +1,7 @@
 import Foundation
 
 /// Comprehensive filters for AO3 advanced search
-public struct AO3SearchFilters {
+public struct AO3SearchFilters: Equatable, Hashable, Sendable {
     // Work Info
     public var title: String?
     public var creators: String?

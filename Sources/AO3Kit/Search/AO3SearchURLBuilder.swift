@@ -24,10 +24,10 @@ internal struct AO3SearchURLBuilder {
         appendIfNonEmpty("title", value: filters.title, to: &params)
         appendIfNonEmpty("creators", value: filters.creators, to: &params)
         appendIfNonEmpty("revised_at", value: filters.revisedAt, to: &params)
-        if let complete = filters.complete {
+        if let complete = filters.complete, complete != .all {
             params.append("work_search%5Bcomplete%5D=\(complete.rawValue)")
         }
-        if let crossover = filters.crossover {
+        if let crossover = filters.crossover, crossover != .include {
             params.append("work_search%5Bcrossover%5D=\(crossover.rawValue)")
         }
         if let singleChapter = filters.singleChapter, singleChapter {
@@ -44,12 +44,12 @@ internal struct AO3SearchURLBuilder {
             params.append("work_search%5Brating_ids%5D=\(ratingID(for: rating))")
         }
 
-        for warning in filters.warnings {
+        for warning in filters.warnings.sorted(by: { (warningID(for: $0), $0.rawValue) < (warningID(for: $1), $1.rawValue) }) {
             params.append("work_search%5Barchive_warning_ids%5D%5B%5D=\(warningID(for: warning))")
         }
 
         // AO3 expects array notation (`category_ids[]`) when filtering multiple categories
-        for category in filters.categories {
+        for category in filters.categories.sorted(by: { (categoryID(for: $0), $0.rawValue) < (categoryID(for: $1), $1.rawValue) }) {
             params.append("work_search%5Bcategory_ids%5D%5B%5D=\(categoryID(for: category))")
         }
 

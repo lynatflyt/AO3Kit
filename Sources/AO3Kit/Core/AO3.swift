@@ -341,7 +341,8 @@ public struct AO3 {
     public static func searchWorkPaginated(
         query: String,
         page: Int = 1,
-        filters: AO3SearchFilters
+        filters: AO3SearchFilters,
+        bypassCache: Bool = false
     ) async throws -> AO3WorksResult {
         do {
             var components: [String] = []
@@ -354,7 +355,7 @@ public struct AO3 {
             components.append(filters.buildURLParameters())
 
             let urlString = "\(AO3Utils.baseURL)/works/search?\(components.joined(separator: "&"))"
-            return try await executeSearchPaginated(urlString: urlString)
+            return try await executeSearchPaginated(urlString: urlString, bypassCache: bypassCache)
         } catch let error as AO3Exception {
             throw error
         } catch {
@@ -369,23 +370,32 @@ public struct AO3 {
         type: AO3AutocompleteType,
         term: String
     ) async throws -> [String] {
-        guard !term.isEmpty else { return [] }
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
 
-        let encodedTerm = AO3Utils.formURLEncode(term)
-        let urlString = "\(AO3Utils.baseURL)/autocomplete/\(type.rawValue).json?term=\(encodedTerm)"
+        return try await AO3AutocompleteCache.shared.fetch(type: type, term: trimmed) {
+            let encodedTerm = AO3Utils.formURLEncode(trimmed)
+            let urlString = "\(AO3Utils.baseURL)/autocomplete/\(type.rawValue).json?term=\(encodedTerm)"
 
-        let response = try await AO3Utils.get(urlString, headers: ["Accept": "application/json"])
-        guard response.statusCode == 200 else {
-            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+            let response = try await AO3Utils.get(urlString, headers: ["Accept": "application/json"])
+            guard response.statusCode == 200 else {
+                throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+            }
+
+            struct AutocompleteResult: Decodable {
+                let id: String
+                let name: String
+            }
+
+            let results = try AO3Utils.jsonDecoder.decode([AutocompleteResult].self, from: response.data)
+            return results.map(\.name)
         }
+    }
 
-        struct AutocompleteResult: Decodable {
-            let id: String
-            let name: String
-        }
-
-        let results = try AO3Utils.jsonDecoder.decode([AutocompleteResult].self, from: response.data)
-        return results.map(\.name)
+    /// Clears local in-memory search result and autocomplete caches.
+    public static func clearSearchCaches() async {
+        await AO3SearchCache.shared.clear()
+        await AO3AutocompleteCache.shared.clear()
     }
 
     // MARK: - Private Listing Helpers
@@ -440,28 +450,37 @@ public struct AO3 {
         return document
     }
 
-    private static func executeSearchPaginated(urlString: String) async throws -> AO3WorksResult {
-        let response = try await AO3Utils.get(urlString)
+    private static func executeSearchPaginated(
+        urlString: String,
+        bypassCache: Bool = false
+    ) async throws -> AO3WorksResult {
+        let authScope = await AO3Auth.shared.isLoggedIn ? "auth" : "anon"
+        return try await AO3SearchCache.shared.fetch(
+            key: "\(authScope)|\(urlString)",
+            bypassCache: bypassCache
+        ) {
+            let response = try await AO3Utils.get(urlString)
 
-        guard response.statusCode == 200 else {
-            throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+            guard response.statusCode == 200 else {
+                throw AO3Exception.invalidStatusCode(response.statusCode, nil)
+            }
+
+            guard let body = String(data: response.data, encoding: .utf8) else {
+                throw AO3Exception.noBodyReturned
+            }
+
+            let document = try SwiftSoup.parse(body)
+            await AO3.validateSession(from: document)
+
+            let result = try AO3SearchResultParser().parseSearchResultsWithPagination(from: document)
+
+            let cache = await AO3Configuration.shared.getCache()
+            for work in result.works {
+                await cache?.setWork(work)
+            }
+
+            return result
         }
-
-        guard let body = String(data: response.data, encoding: .utf8) else {
-            throw AO3Exception.noBodyReturned
-        }
-
-        let document = try SwiftSoup.parse(body)
-        await AO3.validateSession(from: document)
-
-        let result = try AO3SearchResultParser().parseSearchResultsWithPagination(from: document)
-
-        let cache = await AO3Configuration.shared.getCache()
-        for work in result.works {
-            await cache?.setWork(work)
-        }
-
-        return result
     }
 
     // MARK: - Kudos Info

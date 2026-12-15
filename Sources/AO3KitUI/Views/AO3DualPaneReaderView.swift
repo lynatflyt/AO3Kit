@@ -925,14 +925,14 @@ private final class DualPaneSpreadCell: UICollectionViewCell {
     private let leftPageLabel: UILabel = {
         let label = UILabel()
         label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        label.textAlignment = .center
+        label.textAlignment = .left
         return label
     }()
 
     private let rightPageLabel: UILabel = {
         let label = UILabel()
         label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        label.textAlignment = .center
+        label.textAlignment = .right
         return label
     }()
 

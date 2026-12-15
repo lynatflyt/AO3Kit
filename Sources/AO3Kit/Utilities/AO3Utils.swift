@@ -117,11 +117,9 @@ internal enum AO3Utils {
         return allowed
     }()
 
-    private static let formURLAllowed: CharacterSet = {
-        var allowed = CharacterSet.alphanumerics
-        allowed.insert(charactersIn: "-._*")
-        return allowed
-    }()
+    private static let formURLAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._*"
+    )
 
     // MARK: - HTTP Requests
 
@@ -254,14 +252,11 @@ internal enum AO3Utils {
 
     // MARK: - URL Encoding
 
-    /// Encodes a string for use in AO3 query values.
-    /// AO3 represents literal slashes in tag/search values as `*s*`.
+    /// Encodes a string for use in AO3 query parameters using `application/x-www-form-urlencoded` encoding.
+    /// Ensures reserved query delimiters (`&`, `/`, `+`, `=`, `,`) and non-ASCII characters are percent-encoded
+    /// and spaces are encoded as `+`.
     static func ao3URLEncode(_ string: String) -> String {
-        var encoded = string.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? string
-        encoded = encoded.replacingOccurrences(of: "+", with: "%20")
-        encoded = encoded.replacingOccurrences(of: "%2F", with: "*s*")
-        encoded = encoded.replacingOccurrences(of: "%2f", with: "*s*")
-        return encoded
+        formURLEncode(string)
     }
 
     /// Encodes one path component while preventing embedded slashes from changing path structure.
