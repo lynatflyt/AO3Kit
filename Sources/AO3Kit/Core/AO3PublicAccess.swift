@@ -57,7 +57,20 @@ final class PublicWorkAccess: NSObject, URLSessionTaskDelegate {
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(accepts(request.url) ? request : nil)
+        completionHandler(redirectRequest(request))
+    }
+
+    func redirectRequest(_ request: URLRequest) -> URLRequest? {
+        guard let url = request.url, accepts(url),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        // AO3 drops the reader's view_adult flag on first-chapter redirects.
+        // This session has no cookies to remember that choice.
+        var next = request
+        if url.pathComponents.count == 5, parts.queryItems?.contains(where: { $0.name == "view_adult" }) != true {
+            next.url = url.appending(queryItems: [URLQueryItem(name: "view_adult", value: "true")])
+        }
+        next.httpShouldHandleCookies = false
+        return next
     }
 
     func isReadable(_ data: Data, response: HTTPURLResponse) throws -> Bool {
